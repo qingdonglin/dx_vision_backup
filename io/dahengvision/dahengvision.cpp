@@ -206,9 +206,9 @@ void DahengVision::open()
             // BayerBG8转RGB，但直接转换为BGR以解决红蓝颠倒问题
             cv::Mat bayer_img(height_, width_, CV_8UC1, frame_buffer->pImgBuf);
             // 水平+垂直翻转
-            cv::flip(bayer_img, bayer_img, -1);  // 水平+垂直翻转
+            //cv::flip(bayer_img, bayer_img, -1);  // 水平+垂直翻转
             cv::Mat rgb_img;
-            cv::cvtColor(bayer_img, rgb_img, cv::COLOR_BayerRG2BGR);
+            cv::cvtColor(bayer_img, rgb_img, cv::COLOR_BayerBG2BGR);
 
             // 存入线程安全队列
             CameraData data;

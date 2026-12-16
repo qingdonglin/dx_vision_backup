@@ -112,10 +112,25 @@ int main(int argc, char * argv[])
 
   cv::Mat img;
   std::chrono::steady_clock::time_point t;
+  
+  // 帧率计算变量
+  int frame_count = 0;
+  double fps = 0.0;
+  std::chrono::steady_clock::time_point last_time = std::chrono::steady_clock::now();
 
   while (!exiter.exit()) {
     camera.read(img, t);
     auto q = gimbal.q(t);
+    
+    // 计算帧率
+    frame_count++;
+    auto current_time = std::chrono::steady_clock::now();
+    double elapsed = std::chrono::duration<double>(current_time - last_time).count();
+    if (elapsed > 1.0) { // 每秒更新一次
+      fps = frame_count / elapsed;
+      frame_count = 0;
+      last_time = current_time;
+    }
 
     solver.set_R_gimbal2world(q);
     auto armors = yolo.detect(img);
@@ -142,10 +157,27 @@ int main(int argc, char * argv[])
       tools::draw_points(img, image_points, {0, 0, 255});
     }
 
+    // 显示帧率
+    std::string fps_text = fmt::format("FPS: {:.1f}", fps);
+    cv::putText(img, fps_text, cv::Point(10, 30), cv::FONT_HERSHEY_SIMPLEX, 1.0, cv::Scalar(0, 255, 0), 2);
+    
     cv::resize(img, img, {}, 0.5, 0.5);  // 显示时缩小图片尺寸
     cv::imshow("reprojection", img);
     auto key = cv::waitKey(1);
     if (key == 'q') break;
+        // ===== 按键动态调 distance_offsets 表 =====
+    // 近点(表第一行, 0.5m): w/s 调 pitch, a/d 调 yaw
+    if (key == 'w') planner.adjust_near_pitch(0.5);
+    if (key == 's') planner.adjust_near_pitch(-0.5);
+    if (key == 'a') planner.adjust_near_yaw(0.5);
+    if (key == 'd') planner.adjust_near_yaw(-0.5);
+    // 远点(表最后一行, 2.5m): i/k 调 pitch, j/l 调 yaw
+    if (key == 'i') planner.adjust_far_pitch(0.5);
+    if (key == 'k') planner.adjust_far_pitch(-0.5);
+    if (key == 'j') planner.adjust_far_yaw(0.5);
+    if (key == 'l') planner.adjust_far_yaw(-0.5);
+    if (key == 'r') planner.reset_offsets();
+
   }
 
   quit = true;

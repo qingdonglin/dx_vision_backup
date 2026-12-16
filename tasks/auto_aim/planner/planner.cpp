@@ -22,7 +22,7 @@ Planner::Planner(const std::string & config_path)
       distance_offsets_.emplace_back(offset[0], offset[1] / 57.3, offset[2] / 57.3);
     }
   }
-  
+  distance_offsets_orig_ = distance_offsets_;  // 保存原始表，供 reset 用
   // // 确保偏移量按距离升序排序
   // std::sort(distance_offsets_.begin(), distance_offsets_.end(), 
   //           [](const auto & a, const auto & b) { return std::get<0>(a) < std::get<0>(b); });
@@ -254,5 +254,49 @@ std::pair<double, double> Planner::get_offset_by_distance(double distance)
   
   return {0.0, 0.0}; // 兜底返回
 }
+void Planner::adjust_near_yaw(double deg)
+{
+  if (distance_offsets_.empty()) return;
+  std::get<1>(distance_offsets_.front()) += deg / 57.3;  // 表第一行(0.5m) yaw
+  print_current_offsets();
+}
 
+void Planner::adjust_near_pitch(double deg)
+{
+  if (distance_offsets_.empty()) return;
+  std::get<2>(distance_offsets_.front()) += deg / 57.3;  // 表第一行(0.5m) pitch
+  print_current_offsets();
+}
+
+void Planner::adjust_far_yaw(double deg)
+{
+  if (distance_offsets_.size() < 2) return;
+  std::get<1>(distance_offsets_.back()) += deg / 57.3;  // 表最后一行(2.5m) yaw
+  print_current_offsets();
+}
+
+void Planner::adjust_far_pitch(double deg)
+{
+  if (distance_offsets_.size() < 2) return;
+  std::get<2>(distance_offsets_.back()) += deg / 57.3;  // 表最后一行(2.5m) pitch
+  print_current_offsets();
+}
+
+void Planner::reset_offsets()
+{
+  // 逐元素恢复，避免与 plan 线程读冲突
+  for (size_t i = 0; i < distance_offsets_.size() && i < distance_offsets_orig_.size(); ++i) {
+    distance_offsets_[i] = distance_offsets_orig_[i];
+  }
+  print_current_offsets();
+}
+
+void Planner::print_current_offsets()
+{
+  tools::logger()->info("--- distance_offsets (度) ---");
+  for (size_t i = 0; i < distance_offsets_.size(); ++i) {
+    const auto & [d, y, p] = distance_offsets_[i];
+    tools::logger()->info("  [{}] dist={:.2f}m  yaw={:+.1f}  pitch={:+.1f}", i, d, y * 57.3, p * 57.3);
+  }
+}
 }  // namespace auto_aim

@@ -190,3 +190,4 @@ int main(int argc, char * argv[])
   // 输出yaml
   print_yaml(R_gimbal2imubody_data, R_camera2gimbal, t_camera2gimbal, ypr);
 }
+

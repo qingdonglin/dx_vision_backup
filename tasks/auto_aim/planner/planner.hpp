@@ -38,10 +38,17 @@ public:
 
   Plan plan(Target target, double bullet_speed);
   Plan plan(std::optional<Target> target, double bullet_speed);
-
+    // ===== 按键动态调参（distance_offsets 表）=====
+  void adjust_near_yaw(double deg);    // 改表第一行(0.5m)的 yaw
+  void adjust_near_pitch(double deg);  // 改表第一行(0.5m)的 pitch
+  void adjust_far_yaw(double deg);     // 改表最后一行(2.5m)的 yaw
+  void adjust_far_pitch(double deg);   // 改表最后一行(2.5m)的 pitch
+  void reset_offsets();                // 恢复 yaml 原始表值
+  void print_current_offsets();        // 打印整张表（度）
 private:
   // 距离相关的偏移量配置，格式：distance -> (yaw_offset, pitch_offset)
   std::vector<std::tuple<double, double, double>> distance_offsets_;
+  std::vector<std::tuple<double, double, double>> distance_offsets_orig_;  // reset 用原始副本
   double fire_thresh_;
   double low_speed_delay_time_, high_speed_delay_time_, decision_speed_;
 

@@ -26,6 +26,9 @@ Gimbal::Gimbal(const std::string & config_path)
   thread_ = std::thread(&Gimbal::read_thread, this);
 
   tools::logger()->info("[Gimbal] Initialized successfully.");
+    // 等待电控送来前两帧姿态，初始化插值用的前后帧（仿 CBoard::imu_at）
+  queue_.pop(data_ahead_);
+  queue_.pop(data_behind_);
 }
 
 Gimbal::~Gimbal()
@@ -65,11 +68,27 @@ std::string Gimbal::str(GimbalMode mode) const
 
 Eigen::Quaterniond Gimbal::q(std::chrono::steady_clock::time_point t)
 {
-  std::lock_guard<std::mutex> lock(mutex_);
-  // 从yaw和pitch创建四元数（Z-Y-X旋转顺序）
-  Eigen::Quaterniond q = Eigen::AngleAxisd(state_.yaw, Eigen::Vector3d::UnitZ()) *
-                        Eigen::AngleAxisd(state_.pitch, Eigen::Vector3d::UnitY());
-  return q.normalized();
+  // 按时间取姿态：从队列里找 t 时刻前后的两帧，四元数插值。
+  // 消除"用最新姿态解释滞后图像"的时间错位 —— 云台一动，静止目标不再被算成在动。
+  if (std::get<1>(data_behind_) < t) data_ahead_ = data_behind_;
+
+  while (true) {
+    queue_.pop(data_behind_);
+    if (std::get<1>(data_behind_) > t) break;
+    data_ahead_ = data_behind_;
+  }
+
+  Eigen::Quaterniond q_a = std::get<0>(data_ahead_).normalized();
+  Eigen::Quaterniond q_b = std::get<0>(data_behind_).normalized();
+  auto t_a = std::get<1>(data_ahead_);
+  auto t_b = std::get<1>(data_behind_);
+  auto t_c = t;
+  std::chrono::duration<double> t_ab = t_b - t_a;
+  std::chrono::duration<double> t_ac = t_c - t_a;
+
+  auto k = t_ac / t_ab;
+  Eigen::Quaterniond q_c = q_a.slerp(k, q_b).normalized();
+  return q_c;
 }
 
 void Gimbal::send(io::VisionToGimbal VisionToGimbal)
@@ -205,7 +224,11 @@ void Gimbal::read_thread()
         tools::logger()->warn("[Gimbal] Invalid mode: {}", temp_mode);
         break;
     }
-  
+      // 将带时间戳的姿态压入队列，供 q(t) 按图像时刻取姿态（消除时间错位）
+    Eigen::Quaterniond q_recv =
+      (Eigen::AngleAxisd(temp_yaw, Eigen::Vector3d::UnitZ()) *
+       Eigen::AngleAxisd(temp_pitch, Eigen::Vector3d::UnitY())).normalized();
+    queue_.push({q_recv, std::chrono::steady_clock::now()});
     // // 打印接收云台信息
     // tools::logger()->debug("[Gimbal] Data received successfully. Mode: {}, Yaw: {:.2f}, Pitch: {:.2f},CRC: {}",
     //                 temp_id, static_cast<int>(temp_mode), temp_yaw * 57.3, temp_pitch * 57.3, temp_crc16);

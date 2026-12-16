@@ -52,20 +52,17 @@ second_tolerance: 2 # 远距离射击容差，degree
 judge_distance: 2 #距离判断阈值
 auto_fire: true # 是否由自瞄控制射击
 
-# camera_name: "mindvision"
-# exposure_ms: 2
-# gamma: 0.5
-# vid_pid: "f622:d13a"
 
-camera_name: "hikrobot"
-exposure_ms: 3
-gain: 10.0
-vid_pid: "2bdf:0001"
 
-# camera_name: "dahengvision"
-# exposure_ms: 2  # 曝光时间(毫秒)
-# gamma: 0.5      # 伽马值
-# vid_pid: "2ba2:4d55"  # 大恒相机的VID:PID，可通过 `lsusb` 命令查看
+# camera_name: "hikrobot"
+# exposure_ms: 3
+# gain: 10.0
+# vid_pid: "2bdf:0001"
+
+camera_name: "dahengvision"
+exposure_ms: 50 # 曝光时间(毫秒)
+gamma: 15      # 伽马值
+vid_pid: "2ba2:4d55"  # 大恒相机的VID:PID，可通过 `lsusb` 命令查看
 
 # 相机与云台变换矩阵
 # -1  0  0
@@ -73,9 +70,9 @@ vid_pid: "2bdf:0001"
 #  0  0  1
 R_gimbal2imubody: [-1, 0, 0, 0, -1, 0, 0, 0, 1]
 
-# 相机同理想情况的偏角: yaw0.46 pitch0.61 roll-1.53 degree
-R_camera2gimbal: [-0.0083195760046954614, 0.010498791137270739, 0.99991027599468041, -0.99960756138647755, -0.026835747568381807, -0.0080352891314148939, 0.026748978935305992, -0.99958472279097077, 0.010717933047771133]
-t_camera2gimbal: [0.094969301833534511, 0.095006290298006682, 0.050987066291756609]
+# 相机同理想情况的偏角: yaw-0.56 pitch0.42 roll-1.81 degree
+R_camera2gimbal: [0.0094525557562965545, 0.0076755468600450648, 0.9999258648370255, -0.99945398638704219, -0.031588319629946904, 0.0096905705717549463, 0.03166035825324711, -0.99947149236151578, 0.0073727655544226778]
+t_camera2gimbal: [0.13896449776991429, 0.0016645156598860274, 0.045653029822075177]
 
 # 相机内参和畸变系数
 # 重投影误差: 0.2697px
