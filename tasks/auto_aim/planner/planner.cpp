@@ -1,5 +1,7 @@
 #include "planner.hpp"
 
+#include <cmath>
+#include <stdexcept>
 #include <vector>
 
 #include "tools/math_tools.hpp"
@@ -10,6 +12,45 @@ using namespace std::chrono_literals;
 
 namespace auto_aim
 {
+namespace
+{
+struct ClosestArmor
+{
+  Eigen::Vector4d xyza;
+  std::size_t index;
+};
+
+double usable_bullet_speed(double bullet_speed)
+{
+  if (!std::isfinite(bullet_speed) || bullet_speed < 10 || bullet_speed > 25) return 22;
+  return bullet_speed;
+}
+
+ClosestArmor closest_armor(const Target & target)
+{
+  const auto armors = target.armor_xyza_list();
+  if (armors.empty()) throw std::runtime_error("Target has no armor!");
+  std::size_t index = 0;
+  for (std::size_t i = 1; i < armors.size(); ++i) {
+    if (armors[i].head<2>().squaredNorm() < armors[index].head<2>().squaredNorm()) index = i;
+  }
+  return {armors[index], index};
+}
+
+// Shared by the MPC path and the frame-local preview. Preserve the existing
+// single-step flight prediction; do not add the MPC horizon to the impact time.
+double predict_flight(Target & target, double bullet_speed)
+{
+  const auto armor = closest_armor(target).xyza;
+  const auto flight = tools::Trajectory(bullet_speed, armor.head<2>().norm(), armor.z());
+  if (flight.unsolvable || !std::isfinite(flight.fly_time)) {
+    throw std::runtime_error("Unsolvable bullet trajectory!");
+  }
+  target.predict(flight.fly_time);
+  return flight.fly_time;
+}
+}  // namespace
+
 Planner::Planner(const std::string & config_path)
 {
   auto yaml = tools::load(config_path);
@@ -38,28 +79,15 @@ Planner::Planner(const std::string & config_path)
 
 Plan Planner::plan(Target target, double bullet_speed)
 {
-  // 0. Check bullet speed
-  if (bullet_speed < 10 || bullet_speed > 25) {
-    bullet_speed = 22;
-  }
-
-  // 1. Predict fly_time
-  Eigen::Vector3d xyz;
-  auto min_dist = 1e10;
-  for (auto & xyza : target.armor_xyza_list()) {
-    auto dist = xyza.head<2>().norm();
-    if (dist < min_dist) {
-      min_dist = dist;
-      xyz = xyza.head<3>();
-    }
-  }
-  auto bullet_traj = tools::Trajectory(bullet_speed, min_dist, xyz.z());
-  target.predict(bullet_traj.fly_time);
+  std::lock_guard<std::mutex> lock(plan_mutex_);
+  bullet_speed = usable_bullet_speed(bullet_speed);
 
   // 2. Get trajectory
   double yaw0;
   Trajectory traj;
   try {
+    predict_flight(target, bullet_speed);
+    debug_xyza = closest_armor(target).xyza;
     yaw0 = aim(target, bullet_speed)(0);
     traj = get_trajectory(target, yaw0, bullet_speed);
   } catch (const std::exception & e) {
@@ -119,6 +147,34 @@ Plan Planner::plan(std::optional<Target> target, double bullet_speed)
   return plan(*target, bullet_speed);
 }
 
+AimPreview Planner::preview(
+  Target target, double bullet_speed, std::chrono::steady_clock::time_point frame_time,
+  std::chrono::steady_clock::time_point now) const
+{
+  AimPreview result;
+  result.frame_age_s = tools::delta_time(now, frame_time);
+  result.angular_velocity = target.ekf_x()[7];
+  result.delay_s = std::abs(result.angular_velocity) > decision_speed_
+                     ? high_speed_delay_time_ : low_speed_delay_time_;
+
+  // Work only on this frame's Target copy. No MPC solver, shared debug state,
+  // or calibration table is accessed by the drawing thread.
+  try {
+    const auto current_armors = target.armor_xyza_list();
+    const auto future = now + std::chrono::microseconds(int(result.delay_s * 1e6));
+    target.predict(future);
+    result.fly_time_s = predict_flight(target, usable_bullet_speed(bullet_speed));
+    const auto armor = closest_armor(target);
+    result.xyza = armor.xyza;
+    result.current_xyza = current_armors.at(armor.index);
+    result.lead_time_s = result.frame_age_s + result.delay_s + result.fly_time_s;
+    result.valid = result.xyza.allFinite() && result.current_xyza.allFinite();
+  } catch (const std::exception &) {
+    result.valid = false;
+  }
+  return result;
+}
+
 void Planner::setup_yaw_solver(const std::string & config_path)
 {
   auto yaml = tools::load(config_path);
@@ -167,24 +223,13 @@ void Planner::setup_pitch_solver(const std::string & config_path)
 
 Eigen::Matrix<double, 2, 1> Planner::aim(const Target & target, double bullet_speed)
 {
-  Eigen::Vector3d xyz;
-  double yaw;
-  auto min_dist = 1e10;
-
-  for (auto & xyza : target.armor_xyza_list()) {
-    auto dist = xyza.head<2>().norm();
-    if (dist < min_dist) {
-      min_dist = dist;
-      xyz = xyza.head<3>();
-      yaw = xyza[3];
-    }
-  }
+  const auto armor = closest_armor(target).xyza;
+  const Eigen::Vector3d xyz = armor.head<3>();
+  const auto min_dist = xyz.head<2>().norm();
   
   // 获取当前距离对应的偏移量
   auto [yaw_offset, pitch_offset] = get_offset_by_distance(min_dist);
   
-  debug_xyza = Eigen::Vector4d(xyz.x(), xyz.y(), xyz.z(), yaw);
-
   auto azim = std::atan2(xyz.y(), xyz.x());
   auto bullet_traj = tools::Trajectory(bullet_speed, min_dist, xyz.z());
   if (bullet_traj.unsolvable) throw std::runtime_error("Unsolvable bullet trajectory!");
@@ -256,43 +301,56 @@ std::pair<double, double> Planner::get_offset_by_distance(double distance)
 }
 void Planner::adjust_near_yaw(double deg)
 {
-  if (distance_offsets_.empty()) return;
-  std::get<1>(distance_offsets_.front()) += deg / 57.3;  // 表第一行(0.5m) yaw
+  {
+    std::lock_guard<std::mutex> lock(plan_mutex_);
+    if (distance_offsets_.empty()) return;
+    std::get<1>(distance_offsets_.front()) += deg / 57.3;  // 表第一行(0.5m) yaw
+  }
   print_current_offsets();
 }
 
 void Planner::adjust_near_pitch(double deg)
 {
-  if (distance_offsets_.empty()) return;
-  std::get<2>(distance_offsets_.front()) += deg / 57.3;  // 表第一行(0.5m) pitch
+  {
+    std::lock_guard<std::mutex> lock(plan_mutex_);
+    if (distance_offsets_.empty()) return;
+    std::get<2>(distance_offsets_.front()) += deg / 57.3;  // 表第一行(0.5m) pitch
+  }
   print_current_offsets();
 }
 
 void Planner::adjust_far_yaw(double deg)
 {
-  if (distance_offsets_.size() < 2) return;
-  std::get<1>(distance_offsets_.back()) += deg / 57.3;  // 表最后一行(2.5m) yaw
+  {
+    std::lock_guard<std::mutex> lock(plan_mutex_);
+    if (distance_offsets_.size() < 2) return;
+    std::get<1>(distance_offsets_.back()) += deg / 57.3;  // 表最后一行(2.5m) yaw
+  }
   print_current_offsets();
 }
 
 void Planner::adjust_far_pitch(double deg)
 {
-  if (distance_offsets_.size() < 2) return;
-  std::get<2>(distance_offsets_.back()) += deg / 57.3;  // 表最后一行(2.5m) pitch
+  {
+    std::lock_guard<std::mutex> lock(plan_mutex_);
+    if (distance_offsets_.size() < 2) return;
+    std::get<2>(distance_offsets_.back()) += deg / 57.3;  // 表最后一行(2.5m) pitch
+  }
   print_current_offsets();
 }
 
 void Planner::reset_offsets()
 {
-  // 逐元素恢复，避免与 plan 线程读冲突
-  for (size_t i = 0; i < distance_offsets_.size() && i < distance_offsets_orig_.size(); ++i) {
-    distance_offsets_[i] = distance_offsets_orig_[i];
+  {
+    std::lock_guard<std::mutex> lock(plan_mutex_);
+    distance_offsets_ = distance_offsets_orig_;
   }
   print_current_offsets();
 }
 
 void Planner::print_current_offsets()
 {
+  std::lock_guard<std::mutex> lock(plan_mutex_);
   tools::logger()->info("--- distance_offsets (度) ---");
   for (size_t i = 0; i < distance_offsets_.size(); ++i) {
     const auto & [d, y, p] = distance_offsets_[i];

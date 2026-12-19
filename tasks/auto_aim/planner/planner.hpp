@@ -2,8 +2,12 @@
 #define AUTO_AIM__PLANNER_HPP
 
 #include <Eigen/Dense>
+#include <chrono>
 #include <list>
+#include <mutex>
 #include <optional>
+#include <tuple>
+#include <vector>
 
 #include "tasks/auto_aim/target.hpp"
 #include "tinympc/tiny_api.hpp"
@@ -15,6 +19,19 @@ constexpr int HALF_HORIZON = 50;
 constexpr int HORIZON = HALF_HORIZON * 2;
 
 using Trajectory = Eigen::Matrix<double, 4, HORIZON>;  // yaw, yaw_vel, pitch, pitch_vel
+
+// Geometry preview for one camera frame, before yaw/pitch calibration offsets.
+struct AimPreview
+{
+  bool valid = false;
+  Eigen::Vector4d xyza = Eigen::Vector4d::Zero();
+  Eigen::Vector4d current_xyza = Eigen::Vector4d::Zero();  // same plate at frame time
+  double frame_age_s = 0;
+  double delay_s = 0;
+  double fly_time_s = 0;
+  double lead_time_s = 0;
+  double angular_velocity = 0;
+};
 
 struct Plan
 {
@@ -33,12 +50,15 @@ struct Plan
 class Planner
 {
 public:
-  Eigen::Vector4d debug_xyza;
+  Eigen::Vector4d debug_xyza = Eigen::Vector4d::Zero();  // legacy, planning thread only
   Planner(const std::string & config_path);
 
   Plan plan(Target target, double bullet_speed);
   Plan plan(std::optional<Target> target, double bullet_speed);
-    // ===== 按键动态调参（distance_offsets 表）=====
+  AimPreview preview(
+    Target target, double bullet_speed, std::chrono::steady_clock::time_point frame_time,
+    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+  // ===== 按键动态调参（distance_offsets 表）=====
   void adjust_near_yaw(double deg);    // 改表第一行(0.5m)的 yaw
   void adjust_near_pitch(double deg);  // 改表第一行(0.5m)的 pitch
   void adjust_far_yaw(double deg);     // 改表最后一行(2.5m)的 yaw
@@ -46,6 +66,8 @@ public:
   void reset_offsets();                // 恢复 yaml 原始表值
   void print_current_offsets();        // 打印整张表（度）
 private:
+  // Keep each MPC solve and each keyboard calibration update consistent.
+  std::mutex plan_mutex_;
   // 距离相关的偏移量配置，格式：distance -> (yaw_offset, pitch_offset)
   std::vector<std::tuple<double, double, double>> distance_offsets_;
   std::vector<std::tuple<double, double, double>> distance_offsets_orig_;  // reset 用原始副本
