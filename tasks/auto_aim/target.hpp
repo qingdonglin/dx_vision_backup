@@ -14,6 +14,19 @@
 namespace auto_aim
 {
 
+// One value snapshot per target. Copies sent to MPC keep their own frame's parameters.
+struct EkfNoise
+{
+  double q_accel = 100.0;
+  double q_angular_accel = 400.0;
+  double r_yaw = 4e-3;
+  double r_pitch = 4e-3;
+  double r_distance_base = 1.0;
+  double r_distance_scale = 1.0;
+  double r_angle_base = 9e-2;
+  double r_angle_scale = 1.0;
+};
+
 class Target
 {
 public:
@@ -32,6 +45,10 @@ public:
   void predict(std::chrono::steady_clock::time_point t);
   void predict(double dt);
   void update(const Armor & armor);
+  void set_ekf_noise(const EkfNoise & noise)
+  {
+    if (armor_num_ == 4) noise_ = noise;
+  }
 
   Eigen::VectorXd ekf_x() const;
   const tools::ExtendedKalmanFilter & ekf() const;
@@ -46,6 +63,7 @@ public:
   bool checkinit();
 
 private:
+  EkfNoise noise_;
   int armor_num_;
   int switch_count_;
   int update_count_;

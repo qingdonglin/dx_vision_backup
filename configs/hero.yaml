@@ -37,6 +37,18 @@ min_detect_count: 5
 max_temp_lost_count: 15
 outpost_max_temp_lost_count: 75
 
+# 四板目标 EKF。运行中保存本文件，约 0.5 秒内整组生效。Q 和 R 使用方差。
+# 删除或写错字段时保留上一组，恢复默认请把下面八项改回原值。
+ekf_noise:
+  q_accel: 100.0          # 平移加速度方差 (m/s²)²
+  q_angular_accel: 400.0  # 旋转角加速度方差 (rad/s²)²
+  r_yaw: 0.004            # 视线方位角方差 rad²
+  r_pitch: 0.004          # 视线俯仰角方差 rad²
+  r_distance_base: 1.0    # 距离方差基值 m²
+  r_distance_scale: 1.0   # 乘以原距离修正项 ln(1 + |观测夹角 rad|)
+  r_angle_base: 0.09      # 装甲板朝向角方差基值 rad²
+  r_angle_scale: 1.0      # 乘以原朝向修正项 ln(1 + 距离 m) / 200
+
 #####-----aimer参数-----#####
 yaw_offset: -1 # degree -2.5
 pitch_offset: -6 # degree 2
