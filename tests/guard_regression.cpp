@@ -132,6 +132,12 @@ void config_checks(const std::string & file)
   CHECK(plan.control && !plan.fire);
   CHECK(!planner.plan(std::nullopt, 16.5).control);
   CHECK(!planner.plan(target, 0).control);
+  CHECK(Planner::debug_speed(0) == 22);
+  CHECK(Planner::debug_speed(16.5) == 16.5);
+  const auto preview = planner.preview(target, 0, target.timestamp(), target.timestamp());
+  CHECK(preview.valid && preview.assumed_speed && preview.speed_mps == 22);
+  CHECK(!planner.preview(target, 16.5, target.timestamp(), target.timestamp()).assumed_speed);
+
   CHECK(!planner.plan(target, std::numeric_limits<double>::quiet_NaN()).control);
   CHECK(!planner.plan(target, 26).control);
   Target stale(sample(), Clock::now() - 5s, 0.2, 4, Eigen::VectorXd::Ones(11));

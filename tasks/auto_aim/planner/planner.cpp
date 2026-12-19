@@ -82,6 +82,11 @@ Planner::Planner(const std::string & config_path)
   tools::logger()->info("[MPC] auto_fire={} (startup setting)", auto_fire_);
 }
 
+double Planner::debug_speed(double speed)
+{
+  return valid_speed(speed) ? speed : 22.0;  // Preserve the original debug fallback.
+}
+
 Plan Planner::plan(Target target, double bullet_speed)
 {
   std::lock_guard<std::mutex> lock(plan_mutex_);
@@ -171,7 +176,10 @@ AimPreview Planner::preview(
   std::chrono::steady_clock::time_point now) const
 {
   AimPreview result;
-  if (target.diverged() || !valid_speed(bullet_speed) || now < frame_time) return result;
+  if (target.diverged() || now < frame_time) return result;
+  result.assumed_speed = !valid_speed(bullet_speed);
+  result.speed_mps = debug_speed(bullet_speed);
+  bullet_speed = result.speed_mps;
   result.frame_age_s = tools::delta_time(now, frame_time);
   result.angular_velocity = target.ekf().x[7];
   result.delay_s = std::abs(result.angular_velocity) > decision_speed_

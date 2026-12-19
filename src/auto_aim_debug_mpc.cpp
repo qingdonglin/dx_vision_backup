@@ -127,6 +127,10 @@ try {
                            preview.frame_age_s * 1000, preview.delay_s * 1000,
                            preview.fly_time_s * 1000),
           {10, 95}, cv::FONT_HERSHEY_SIMPLEX, 0.65, {0, 255, 255}, 2);
+        if (preview.assumed_speed)
+          cv::putText(
+            img, fmt::format("DEBUG assumed speed {:.1f} m/s", preview.speed_mps), {10, 155},
+            cv::FONT_HERSHEY_SIMPLEX, 0.65, {0, 165, 255}, 2);
       } else {
         cv::putText(img, "Prediction unavailable", {10, 65},
                     cv::FONT_HERSHEY_SIMPLEX, 0.7, {0, 0, 255}, 2);

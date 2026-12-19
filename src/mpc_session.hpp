@@ -85,17 +85,22 @@ private:
       const auto frame = std::atomic_load(&latest_);
       const auto state = gimbal_.state();
       Plan plan{};
-      if (frame->usable(state, Clock::now()))
-        plan = planner_.plan(frame->target, state.bullet_speed);
+      const auto started = Clock::now();
+      const bool debug = plotter_ && frame->target && started >= frame->target->timestamp() &&
+                         started - frame->target->timestamp() < 100ms;
+      const double planning_speed =
+        debug ? Planner::debug_speed(state.bullet_speed) : state.bullet_speed;
+      if (debug || frame->usable(state, started))
+        plan = planner_.plan(frame->target, planning_speed);
 
       // A mode switch, timeout or lost observation during solve invalidates its result.
       const auto current = gimbal_.state();
       const auto now = Clock::now();
       const bool valid =
         !stop_ && frame == std::atomic_load(&latest_) && frame->usable(current, now);
-      if (!valid || !plan.converged) plan = {};
-      send(plan);
-      if (plotter_) plot(*frame, current, plan, now, valid);
+      const Plan output = valid && plan.converged ? plan : Plan{};
+      send(output);
+      if (plotter_) plot(*frame, current, plan, output, now, valid, planning_speed);
       std::this_thread::sleep_for(10ms);
     }
   } catch (const std::exception & e) {
@@ -105,8 +110,8 @@ private:
   }
 
   void plot(
-    const MpcFrame & frame, const io::GimbalState & gs, const Plan & plan, Clock::time_point now,
-    bool valid)
+    const MpcFrame & frame, const io::GimbalState & gs, const Plan & plan, const Plan & output,
+    Clock::time_point now, bool valid, double planning_speed)
   {
     constexpr double deg = 180.0 / CV_PI;
     const auto * x = frame.target ? &frame.target->ekf().x : nullptr;
@@ -118,11 +123,16 @@ private:
       {"target_pitch", plan.target_pitch * deg},
       {"plan_yaw", plan.yaw * deg},
       {"plan_pitch", plan.pitch * deg},
-      {"fire", int(plan.fire)},
-      {"is_empty", int(!plan.control)},
+      {"fire", int(output.fire)},
+      {"is_empty", int(!output.control)},
       {"bullet_speed", gs.bullet_speed},
+      {"planning_speed", planning_speed},
+      {"debug_assumed_speed", int(planning_speed != gs.bullet_speed)},
+      {"output_yaw", output.yaw * deg},
+      {"output_pitch", output.pitch * deg},
+      {"output_control", int(output.control)},
       {"robot_id", gs.id},
-      {"mode", plan.control ? (plan.fire ? 2 : 1) : 0},
+      {"mode", output.control ? (output.fire ? 2 : 1) : 0},
       {"target_z", x ? (*x)[4] : 0.0},
       {"target_vz", x ? (*x)[5] : 0.0},
       {"w", x ? (*x)[7] : 0.0},

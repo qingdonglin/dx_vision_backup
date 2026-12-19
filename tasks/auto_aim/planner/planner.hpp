@@ -27,6 +27,8 @@ using Trajectory = Eigen::Matrix<double, 4, HORIZON>;  // yaw, yaw_vel, pitch, p
 struct AimPreview
 {
   bool valid = false;
+  bool assumed_speed = false;
+  double speed_mps = 0;
   Eigen::Vector4d xyza = Eigen::Vector4d::Zero();
   Eigen::Vector4d current_xyza = Eigen::Vector4d::Zero();  // same plate at frame time
   double frame_age_s = 0;
@@ -56,6 +58,8 @@ class Planner
 public:
   Eigen::Vector4d debug_xyza = Eigen::Vector4d::Zero();  // legacy, planning thread only
   explicit Planner(const std::string & config_path);
+  // Used only by the debug display and plot. A substitute never authorizes serial output.
+  static double debug_speed(double speed);
   bool auto_fire() const { return auto_fire_; }
 
   Plan plan(Target target, double bullet_speed);

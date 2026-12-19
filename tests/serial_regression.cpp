@@ -1,7 +1,9 @@
 // Linux pseudo-terminal integration test. This executable never opens a physical port.
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pty.h>
+#include <sys/socket.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -33,6 +35,7 @@ struct Fixture
   std::filesystem::path config;
   std::atomic<bool> stop{false}, paused{false};
   std::atomic<int> mode{1};
+  std::atomic<float> speed{16.5};
   std::thread sender;
 
   explicit Fixture(const std::string & path)
@@ -57,7 +60,7 @@ struct Fixture
           io::GimbalToVision rx{};
           rx.mode = mode.load();
           rx.id = 1;
-          rx.bullet_speed = 16.5;
+          rx.bullet_speed = speed.load();
           rx.crc16 = tools::get_crc16(reinterpret_cast<uint8_t *>(&rx), sizeof(rx) - 2);
           if (::write(master, &rx, sizeof(rx)) != sizeof(rx)) break;
         }
@@ -142,6 +145,42 @@ try {
     last = test.read_packet();
   }
   check(last.mode == 0 && last.is_empty && !last.shoot, "missing final stop");
+  // With mode IDLE and zero speed, diagnostic planning must still be visible.
+  test.speed = 0;
+  test.mode = 0;
+  test.paused = false;
+  std::this_thread::sleep_for(20ms);
+  const int udp = socket(AF_INET, SOCK_DGRAM, 0);
+  check(udp >= 0, "UDP test socket");
+  sockaddr_in endpoint{};
+  endpoint.sin_family = AF_INET;
+  endpoint.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  check(bind(udp, reinterpret_cast<sockaddr *>(&endpoint), sizeof(endpoint)) == 0, "UDP test bind");
+  socklen_t length = sizeof(endpoint);
+  check(getsockname(udp, reinterpret_cast<sockaddr *>(&endpoint), &length) == 0, "UDP test port");
+  {
+    tools::Plotter plotter("127.0.0.1", ntohs(endpoint.sin_port));
+    auto_aim::MpcSession session(gimbal, planner, &plotter);
+    session.publish({auto_aim::Target(3, 0, 0.2, 0.1)}, false, gimbal.state().generation);
+    bool visible = false;
+    for (int i = 0; i < 6 && !visible; ++i) {
+      pollfd pfd{udp, POLLIN, 0};
+      check(poll(&pfd, 1, 200) > 0, "missing plot data");
+      char buffer[8192];
+      const auto count = recv(udp, buffer, sizeof(buffer), 0);
+      check(count > 0, "empty plot packet");
+      const auto data = nlohmann::json::parse(buffer, buffer + count);
+      visible = std::abs(data.at("plan_pitch").get<double>()) > 1e-3;
+      check(data.at("output_control") == 0 && data.at("fire") == 0, "debug sent control");
+      check(test.read_packet().mode == 0, "debug serial output");
+      if (visible)
+        check(
+          data.at("planning_speed") == 22 && data.at("debug_assumed_speed") == 1,
+          "missing speed assumption");
+    }
+    check(visible && !session.failed(), "diagnostic plan suppressed");
+  }
+  close(udp);
   std::cout << "pseudo-terminal guards passed\n";
 } catch (const std::exception & e) {
   std::cerr << e.what() << '\n';
