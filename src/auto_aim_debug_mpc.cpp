@@ -8,6 +8,7 @@
 
 #include "io/camera.hpp"
 #include "io/gimbal/gimbal.hpp"
+#include "mpc_session.hpp"
 #include "tasks/auto_aim/planner/planner.hpp"
 #include "tasks/auto_aim/solver.hpp"
 #include "tasks/auto_aim/tracker.hpp"
@@ -17,7 +18,6 @@
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
 #include "tools/plotter.hpp"
-#include "tools/thread_safe_queue.hpp"
 
 using namespace std::chrono_literals;
 
@@ -26,7 +26,7 @@ const std::string keys =
   "{@config-path   | configs/standard1.yaml | 位置参数，yaml配置文件路径 }";
 
 int main(int argc, char * argv[])
-{
+try {
   tools::Exiter exiter;
   tools::Plotter plotter;
 
@@ -37,78 +37,15 @@ int main(int argc, char * argv[])
     return 0;
   }
 
-  io::Gimbal gimbal(config_path);
-  io::Camera camera(config_path);
-
   auto_aim::YOLO yolo(config_path, true);
   auto_aim::Solver solver(config_path);
   auto_aim::Tracker tracker(config_path, solver);
   auto_aim::Planner planner(config_path);
 
-  tools::ThreadSafeQueue<std::optional<auto_aim::Target>, true> target_queue(1);
-  target_queue.push(std::nullopt);
-
-  std::atomic<bool> quit = false;
-  auto plan_thread = std::thread([&]() {
-    auto t0 = std::chrono::steady_clock::now();
-
-    while (!quit) {
-      auto target = target_queue.front();
-      auto gs = gimbal.state();
-      auto plan = planner.plan(target, gs.bullet_speed);
-      auto is_empty = target.has_value() ? false : true;
-
-      gimbal.send(
-        plan.control, plan.fire, plan.yaw, plan.yaw_vel, plan.yaw_acc, plan.pitch, plan.pitch_vel,
-        plan.pitch_acc, is_empty);
-
-      nlohmann::json data;
-      data["t"] = tools::delta_time(std::chrono::steady_clock::now(), t0);
-
-      data["gimbal_yaw"] = gs.yaw * 57.2958;  // 世界坐标系中云台当前yaw角度（单位：度）
-      //data["gimbal_yaw_vel"] = gs.yaw_vel;
-      data["gimbal_pitch"] = gs.pitch * 57.2958;  // 世界坐标系中云台当前pitch角度（单位：度）
-      //data["gimbal_pitch_vel"] = gs.pitch_vel;
-
-      data["target_yaw"] = plan.target_yaw * 57.2958;  //目标在世界坐标系中的yaw角度（单位：度）
-      data["target_pitch"] =
-        plan.target_pitch * 57.2958;  //目标在世界坐标系中的pitch角度（单位：度）
-
-      data["plan_yaw"] = plan.yaw * 57.2958;  // 期望在世界坐标系中的yaw角度（单位：度）
-      // data["plan_yaw_vel"] = plan.yaw_vel;
-      // data["plan_yaw_acc"] = plan.yaw_acc;
-
-      data["plan_pitch"] = plan.pitch * 57.2958;  // 期望在世界坐标系中的pitch角度（单位：度）
-      // data["plan_pitch_vel"] = plan.pitch_vel;
-      // data["plan_pitch_acc"] = plan.pitch_acc;
-
-      data["fire"] = plan.fire ? 1 : 0;
-      data["is_empty"] = is_empty ? 1 : 0;
-      data["bullet_speed"] = gs.bullet_speed;
-      data["robot_id"] = gs.id;
-      data["mode"] = plan.control ? (plan.fire ? 2 : 1) : 0;
-      if (target.has_value()) {
-        data["target_z"] = target->ekf_x()[4];   //z目标在世界坐标系中的z轴位置坐标
-        data["target_vz"] = target->ekf_x()[5];  //vz目标在z轴方向的速度分量
-      }
-
-      if (target.has_value()) {
-        data["w"] = target->ekf_x()[7];
-      } else {
-        data["w"] = 0.0;
-      }
-
-      float diff_yaw = (plan.yaw - gs.yaw)*57.2958;
-      float diff_pitch = (plan.pitch - gs.pitch)*57.2958;
-      data["diff_yaw"] = diff_yaw;
-      data["diff_pitch"] = diff_pitch;
-      data["distance"] = target.has_value() ? std::hypot(target->ekf_x()[0], target->ekf_x()[2]) : 0.0;
-      
-      plotter.plot(data);
-
-      std::this_thread::sleep_for(10ms);
-    }
-  });
+  io::Gimbal gimbal(config_path);
+  io::Camera camera(config_path);
+  auto_aim::MpcSession session(gimbal, planner, &plotter);
+  std::uint64_t last_generation = gimbal.state().generation;
 
   cv::Mat img;
   std::chrono::steady_clock::time_point t;
@@ -118,10 +55,23 @@ int main(int argc, char * argv[])
   double fps = 0.0;
   std::chrono::steady_clock::time_point last_time = std::chrono::steady_clock::now();
 
-  while (!exiter.exit()) {
+  while (!exiter.exit() && !session.failed()) {
     camera.read(img, t);
-    auto q = gimbal.q(t);
-    
+    const auto pose = img.empty() ? std::nullopt : gimbal.try_q(t);
+    if (!pose) {
+      session.clear();
+      tracker.reset();
+      if (cv::waitKey(1) == 'q') break;
+      continue;
+    }
+    const auto gs = gimbal.state();
+    if (gs.generation != last_generation) {
+      session.clear();
+      tracker.reset();
+      last_generation = gs.generation;
+    }
+    const auto & q = *pose;
+
     // 计算帧率
     frame_count++;
     auto current_time = std::chrono::steady_clock::now();
@@ -134,14 +84,11 @@ int main(int argc, char * argv[])
 
     solver.set_R_gimbal2world(q);
     auto armors = yolo.detect(img);
-    auto targets = tracker.track(armors, t,gimbal.state().id);
-    if (!targets.empty())
-      target_queue.push(targets.front());
-    else
-      target_queue.push(std::nullopt);
+    const auto targets = tracker.track(armors, t, gs.id);
+    session.publish(targets, tracker.state() == "tracking", gs.generation);
 
-    if (!targets.empty()) {//绘制目标投影
-      auto target = targets.front();
+    if (!targets.empty()) {
+      const auto & target = targets.front();
 
       // 当前帧target更新后
       std::vector<Eigen::Vector4d> armor_xyza_list = target.armor_xyza_list();
@@ -152,7 +99,7 @@ int main(int argc, char * argv[])
       }
 
       // Use this camera frame's Target, not a shared point from the plan thread.
-      const auto preview = planner.preview(target, gimbal.state().bullet_speed, t);
+      const auto preview = planner.preview(target, gs.bullet_speed, t);
       if (preview.valid) {
         auto image_points = solver.reproject_armor(
           preview.xyza.head(3), preview.xyza[3], target.armor_type, target.name);
@@ -186,6 +133,12 @@ int main(int argc, char * argv[])
       }
     }
 
+    cv::putText(
+      img,
+      fmt::format(
+        "{} | {} | auto_fire {} | {:.1f} m/s", tracker.state(), gimbal.str(gs.mode),
+        planner.auto_fire() ? "ON" : "OFF", gs.bullet_speed),
+      {10, 125}, cv::FONT_HERSHEY_SIMPLEX, 0.65, {0, 255, 255}, 2);
     // 显示帧率
     std::string fps_text = fmt::format("FPS: {:.1f}", fps);
     cv::putText(img, fps_text, cv::Point(10, 30), cv::FONT_HERSHEY_SIMPLEX, 1.0, cv::Scalar(0, 255, 0), 2);
@@ -194,7 +147,7 @@ int main(int argc, char * argv[])
     cv::imshow("reprojection", img);
     auto key = cv::waitKey(1);
     if (key == 'q') break;
-        // ===== 按键动态调 distance_offsets 表 =====
+    // ===== 按键动态调 distance_offsets 表 =====
     // 近点(表第一行, 0.5m): w/s 调 pitch, a/d 调 yaw
     if (key == 'w') planner.adjust_near_pitch(0.5);
     if (key == 's') planner.adjust_near_pitch(-0.5);
@@ -206,12 +159,9 @@ int main(int argc, char * argv[])
     if (key == 'j') planner.adjust_far_yaw(0.5);
     if (key == 'l') planner.adjust_far_yaw(-0.5);
     if (key == 'r') planner.reset_offsets();
-
   }
-
-  quit = true;
-  if (plan_thread.joinable()) plan_thread.join();
-  gimbal.send(false, false, 0, 0, 0, 0, 0, 0, true);
-
-  return 0;
+  return session.failed() ? 1 : 0;
+} catch (const std::exception & e) {
+  tools::logger()->error("MPC stopped: {}", e.what());
+  return 1;
 }

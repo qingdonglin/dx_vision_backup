@@ -1,5 +1,6 @@
 #include <fmt/core.h>
 
+#include <atomic>
 #include <chrono>
 #include <nlohmann/json.hpp>
 #include <opencv2/opencv.hpp>
@@ -49,13 +50,14 @@ int main(int argc, char * argv[])
   auto_aim::Shooter shooter(config_path);
   auto_aim::multithread::CommandGener commandgener(shooter, aimer, gimbal, plotter, true);  // 创建CommandGener实例，开启debug模式
 
+  std::atomic<bool> done{false};
   auto detect_thread = std::thread([&]() {
     cv::Mat img;
     std::chrono::steady_clock::time_point t;
 
-    while (!exiter.exit()) {
+    while (!done && !exiter.exit()) {
       camera.read(img, t);
-      detector.push(img, t);
+      if (!img.empty()) detector.push(img, t);
     }
   });
 
@@ -65,8 +67,18 @@ int main(int argc, char * argv[])
   while (!exiter.exit()) {
     auto t0 = std::chrono::steady_clock::now();
     /// 自瞄核心逻辑
-    auto [img, armors, t] = detector.debug_pop();
-    Eigen::Quaterniond q = gimbal.q(t-1ms);  // 取上一帧的数据,补偿传输延时
+    auto [img, armors, t] = detector.debug_pop(100);
+    if (img.empty()) {
+      commandgener.push({}, std::chrono::steady_clock::now(), 0, Eigen::Vector3d::Zero());
+      if (cv::waitKey(1) == 'q') break;
+      continue;
+    }
+    const auto pose = gimbal.try_q(t - 1ms);
+    if (!pose) {
+      commandgener.push({}, t, 0, Eigen::Vector3d::Zero());
+      continue;
+    }
+    const auto & q = *pose;
     mode = static_cast<io::Mode>(static_cast<int>(gimbal.mode()));  // 转换gimbal模式到io::Mode
 
     if (last_mode != mode) {
@@ -79,6 +91,7 @@ int main(int argc, char * argv[])
     Eigen::Vector3d ypr = tools::eulers(solver.R_gimbal2world(), 2, 1, 0);
 
     auto targets = tracker.track(armors, t);
+    if (tracker.state() != "tracking") targets.clear();
 
     // 通过commandgener发送命令
     commandgener.push(targets, t, gimbal.state().bullet_speed, ypr);
@@ -199,6 +212,7 @@ int main(int argc, char * argv[])
     if (key == 'q') break;
   }
 
+  done = true;
   detect_thread.join();
 
   return 0;

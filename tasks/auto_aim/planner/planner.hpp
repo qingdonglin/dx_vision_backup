@@ -1,9 +1,12 @@
 #ifndef AUTO_AIM__PLANNER_HPP
 #define AUTO_AIM__PLANNER_HPP
 
+#include <yaml-cpp/yaml.h>
+
 #include <Eigen/Dense>
 #include <chrono>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <tuple>
@@ -35,23 +38,25 @@ struct AimPreview
 
 struct Plan
 {
-  bool control;
-  bool fire;
-  float target_yaw;
-  float target_pitch;
-  float yaw;
-  float yaw_vel;
-  float yaw_acc;
-  float pitch;
-  float pitch_vel;
-  float pitch_acc;
+  bool control{};
+  bool fire{};
+  bool converged{};
+  float target_yaw{};
+  float target_pitch{};
+  float yaw{};
+  float yaw_vel{};
+  float yaw_acc{};
+  float pitch{};
+  float pitch_vel{};
+  float pitch_acc{};
 };
 
 class Planner
 {
 public:
   Eigen::Vector4d debug_xyza = Eigen::Vector4d::Zero();  // legacy, planning thread only
-  Planner(const std::string & config_path);
+  explicit Planner(const std::string & config_path);
+  bool auto_fire() const { return auto_fire_; }
 
   Plan plan(Target target, double bullet_speed);
   Plan plan(std::optional<Target> target, double bullet_speed);
@@ -71,15 +76,19 @@ private:
   // 距离相关的偏移量配置，格式：distance -> (yaw_offset, pitch_offset)
   std::vector<std::tuple<double, double, double>> distance_offsets_;
   std::vector<std::tuple<double, double, double>> distance_offsets_orig_;  // reset 用原始副本
+  bool auto_fire_ = false;
   double fire_thresh_;
   double low_speed_delay_time_, high_speed_delay_time_, decision_speed_;
 
-  TinySolver * yaw_solver_;
-  TinySolver * pitch_solver_;
+  struct SolverDeleter
+  {
+    void operator()(TinySolver * solver) const;
+  };
+  using SolverPtr = std::unique_ptr<TinySolver, SolverDeleter>;
+  SolverPtr yaw_solver_, pitch_solver_;
 
-  void setup_yaw_solver(const std::string & config_path);
-  void setup_pitch_solver(const std::string & config_path);
-  
+  static SolverPtr make_solver(const YAML::Node & yaml, const std::string & axis);
+
   // 根据距离计算插值后的偏移量
   std::pair<double, double> get_offset_by_distance(double distance);
 

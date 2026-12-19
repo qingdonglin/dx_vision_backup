@@ -1,14 +1,17 @@
 #include "math_tools.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <opencv2/core.hpp>  // CV_PI
 
 namespace tools
 {
 double limit_rad(double angle)
 {
-  while (angle > CV_PI) angle -= 2 * CV_PI;
-  while (angle <= -CV_PI) angle += 2 * CV_PI;
+  if (!std::isfinite(angle)) return std::numeric_limits<double>::quiet_NaN();
+  if (angle > CV_PI || angle <= -CV_PI) angle = std::remainder(angle, 2 * CV_PI);
+  if (angle <= -CV_PI) angle += 2 * CV_PI;
   return angle;
 }
 
@@ -37,7 +40,7 @@ Eigen::Vector3d eulers(Eigen::Quaterniond q, int axis0, int axis1, int axis2, bo
 
   Eigen::Vector3d eulers;
   auto n2 = a * a + b * b + c * c + d * d;
-  eulers[1] = std::acos(2 * (a * a + b * b) / n2 - 1);
+  eulers[1] = std::acos(std::clamp(2 * (a * a + b * b) / n2 - 1, -1.0, 1.0));
 
   auto half_sum = std::atan2(b, a);
   auto half_diff = std::atan2(-d, c);
@@ -188,7 +191,7 @@ double get_abs_angle(const Eigen::Vector2d & vec1, const Eigen::Vector2d & vec2)
   if (vec1.norm() == 0. || vec2.norm() == 0.) {
     return 0.;
   }
-  return std::acos(vec1.dot(vec2) / (vec1.norm() * vec2.norm()));
+  return std::acos(std::clamp(vec1.dot(vec2) / (vec1.norm() * vec2.norm()), -1.0, 1.0));
 }
 
 double limit_min_max(double input, double min, double max)

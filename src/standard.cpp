@@ -56,6 +56,10 @@ int main(int argc, char * argv[])
 
   while (!exiter.exit()) {
     camera.read(img, t);
+    if (img.empty()) {
+      cboard.send(io::Command{});
+      continue;
+    }
     q = cboard.imu_at(t - 1ms);
     mode = cboard.mode;
 

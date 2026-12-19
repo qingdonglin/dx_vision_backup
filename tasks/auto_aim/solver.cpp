@@ -2,6 +2,9 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
 #include <vector>
 
 #include "tools/logger.hpp"
@@ -28,17 +31,27 @@ Solver::Solver(const std::string & config_path) : R_gimbal2world_(Eigen::Matrix3
 {
   auto yaml = YAML::LoadFile(config_path);
 
-  auto R_gimbal2imubody_data = yaml["R_gimbal2imubody"].as<std::vector<double>>();
-  auto R_camera2gimbal_data = yaml["R_camera2gimbal"].as<std::vector<double>>();
-  auto t_camera2gimbal_data = yaml["t_camera2gimbal"].as<std::vector<double>>();
+  auto vector_param = [&](const char * key, std::size_t size) {
+    auto values = yaml[key].as<std::vector<double>>();
+    if (values.size() != size || !std::all_of(values.begin(), values.end(), [](double v) {
+          return std::isfinite(v);
+        }))
+      throw std::invalid_argument(std::string("Invalid calibration: ") + key);
+    return values;
+  };
+  auto R_gimbal2imubody_data = vector_param("R_gimbal2imubody", 9);
+  auto R_camera2gimbal_data = vector_param("R_camera2gimbal", 9);
+  auto t_camera2gimbal_data = vector_param("t_camera2gimbal", 3);
   R_gimbal2imubody_ = Eigen::Matrix<double, 3, 3, Eigen::RowMajor>(R_gimbal2imubody_data.data());
   R_camera2gimbal_ = Eigen::Matrix<double, 3, 3, Eigen::RowMajor>(R_camera2gimbal_data.data());
   t_camera2gimbal_ = Eigen::Matrix<double, 3, 1>(t_camera2gimbal_data.data());
 
-  auto camera_matrix_data = yaml["camera_matrix"].as<std::vector<double>>();
-  auto distort_coeffs_data = yaml["distort_coeffs"].as<std::vector<double>>();
+  auto camera_matrix_data = vector_param("camera_matrix", 9);
+  auto distort_coeffs_data = vector_param("distort_coeffs", 5);
   Eigen::Matrix<double, 3, 3, Eigen::RowMajor> camera_matrix(camera_matrix_data.data());
   Eigen::Matrix<double, 1, 5> distort_coeffs(distort_coeffs_data.data());
+  if (camera_matrix(0, 0) <= 0 || camera_matrix(1, 1) <= 0)
+    throw std::invalid_argument("Non-positive focal length");
   cv::eigen2cv(camera_matrix, camera_matrix_);
   cv::eigen2cv(distort_coeffs, distort_coeffs_);
 }
@@ -52,15 +65,22 @@ void Solver::set_R_gimbal2world(const Eigen::Quaterniond & q)
 }
 
 //solvePnP（获得姿态）
-void Solver::solve(Armor & armor) const
+bool Solver::solve(Armor & armor) const
 {
+  if (armor.points.size() != 4) return false;
+  for (const auto & p : armor.points)
+    if (!std::isfinite(p.x) || !std::isfinite(p.y)) return false;
+  if (!cv::isContourConvex(armor.points) || cv::contourArea(armor.points) < 1) return false;
   const auto & object_points =
     (armor.type == ArmorType::big) ? BIG_ARMOR_POINTS : SMALL_ARMOR_POINTS;
 
   cv::Vec3d rvec, tvec;
-  cv::solvePnP(
-    object_points, armor.points, camera_matrix_, distort_coeffs_, rvec, tvec, false,
-    cv::SOLVEPNP_IPPE);
+  if (
+    !cv::solvePnP(
+      object_points, armor.points, camera_matrix_, distort_coeffs_, rvec, tvec, false,
+      cv::SOLVEPNP_IPPE) ||
+    !cv::checkRange(rvec) || !cv::checkRange(tvec) || tvec[2] <= 0)
+    return false;
 
   Eigen::Vector3d xyz_in_camera;
   cv::cv2eigen(tvec, xyz_in_camera);
@@ -82,9 +102,12 @@ void Solver::solve(Armor & armor) const
   auto is_balance = (armor.type == ArmorType::big) &&
                     (armor.name == ArmorName::three || armor.name == ArmorName::four ||
                      armor.name == ArmorName::five);
-  if (is_balance) return;
-
-  optimize_yaw(armor);
+  if (
+    !armor.xyz_in_world.allFinite() || !armor.ypr_in_world.allFinite() ||
+    !armor.ypd_in_world.allFinite() || armor.ypd_in_world[2] <= 0)
+    return false;
+  if (!is_balance) optimize_yaw(armor);
+  return armor.ypr_in_world.allFinite();
 }
 
 std::vector<cv::Point2f> Solver::reproject_armor(

@@ -24,7 +24,8 @@ public:
 
   std::tuple<std::list<Armor>, std::chrono::steady_clock::time_point> pop();  //暂时不支持yolov8
 
-  std::tuple<cv::Mat, std::list<Armor>, std::chrono::steady_clock::time_point> debug_pop();
+  std::tuple<cv::Mat, std::list<Armor>, std::chrono::steady_clock::time_point> debug_pop(
+    int wait_ms = -1);
 
 private:
   ov::Core core_;

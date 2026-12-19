@@ -1,11 +1,13 @@
 #ifndef TOOLS__THREAD_SAFE_QUEUE_HPP
 #define TOOLS__THREAD_SAFE_QUEUE_HPP
 
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <iostream>
 #include <mutex>
 #include <queue>
+#include <stdexcept>
 
 namespace tools
 {
@@ -17,6 +19,7 @@ public:
     size_t max_size, std::function<void(void)> full_handler = [] {})
   : max_size_(max_size), full_handler_(full_handler)
   {
+    if (!max_size_) throw std::invalid_argument("Queue must have positive capacity");
   }
 
   void push(const T & value)
@@ -27,6 +30,7 @@ public:
       if (PopWhenFull) {
         queue_.pop();
       } else {
+        lock.unlock();
         full_handler_();
         return;
       }
@@ -36,46 +40,28 @@ public:
     not_empty_condition_.notify_all();
   }
 
-  void pop(T & value)
-  {
-    std::unique_lock<std::mutex> lock(mutex_);
-
-    not_empty_condition_.wait(lock, [this] { return !queue_.empty(); });
-
-    if (queue_.empty()) {
-      std::cerr << "Error: Attempt to pop from an empty queue." << std::endl;
-      return;
-    }
-
-    value = queue_.front();
-    queue_.pop();
-  }
+  void pop(T & value) { value = pop(); }
 
   T pop()
   {
     std::unique_lock<std::mutex> lock(mutex_);
-
     not_empty_condition_.wait(lock, [this] { return !queue_.empty(); });
-
     T value = std::move(queue_.front());
     queue_.pop();
-    return std::move(value);
+    return value;
   }
 
   bool try_pop(T & value, int timeout_ms)
   {
     std::unique_lock<std::mutex> lock(mutex_);
-    
-    if (not_empty_condition_.wait_for(lock, std::chrono::milliseconds(timeout_ms), 
-                                     [this] { return !queue_.empty(); })) {
-      if (!queue_.empty()) {
-        value = queue_.front();
-        queue_.pop();
-        return true;
-      }
-    }
-    return false;
+    if (!not_empty_condition_.wait_for(
+          lock, std::chrono::milliseconds(timeout_ms), [this] { return !queue_.empty(); }))
+      return false;
+    value = std::move(queue_.front());
+    queue_.pop();
+    return true;
   }
+
   T front()
   {
     std::unique_lock<std::mutex> lock(mutex_);

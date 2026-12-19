@@ -6,6 +6,7 @@
 #include <spdlog/spdlog.h>
 
 #include <chrono>
+#include <mutex>
 #include <string>
 
 namespace tools
@@ -28,7 +29,8 @@ void set_logger()
 
 std::shared_ptr<spdlog::logger> logger()
 {
-  if (!logger_) set_logger();
+  static std::once_flag init;
+  std::call_once(init, set_logger);
   return logger_;
 }
 

@@ -1,5 +1,6 @@
 #include "planner.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <vector>
@@ -20,10 +21,13 @@ struct ClosestArmor
   std::size_t index;
 };
 
-double usable_bullet_speed(double bullet_speed)
+bool valid_speed(double speed) { return std::isfinite(speed) && speed >= 10 && speed <= 25; }
+
+double nonnegative(const YAML::Node & yaml, const std::string & key)
 {
-  if (!std::isfinite(bullet_speed) || bullet_speed < 10 || bullet_speed > 25) return 22;
-  return bullet_speed;
+  const auto value = yaml[key].as<double>();
+  if (!std::isfinite(value) || value < 0) throw std::invalid_argument("Invalid " + key);
+  return value;
 }
 
 ClosestArmor closest_armor(const Target & target)
@@ -53,34 +57,35 @@ double predict_flight(Target & target, double bullet_speed)
 
 Planner::Planner(const std::string & config_path)
 {
-  auto yaml = tools::load(config_path);
-  
-  // 读取距离相关的偏移量配置
-  auto offset_list = tools::read<std::vector<std::vector<double>>>(yaml, "distance_offsets");
-  for (const auto & offset : offset_list) {
-    if (offset.size() == 3) {
-      // 转换pitch偏移量为弧度
-      distance_offsets_.emplace_back(offset[0], offset[1] / 57.3, offset[2] / 57.3);
-    }
+  const auto yaml = YAML::LoadFile(config_path);
+  if (yaml["auto_fire"]) auto_fire_ = yaml["auto_fire"].as<bool>();
+  const auto offsets = yaml["distance_offsets"].as<std::vector<std::vector<double>>>();
+  for (const auto & row : offsets) {
+    if (
+      row.size() != 3 ||
+      !std::all_of(row.begin(), row.end(), [](double v) { return std::isfinite(v); }) ||
+      row[0] < 0 || (!distance_offsets_.empty() && row[0] <= std::get<0>(distance_offsets_.back())))
+      throw std::invalid_argument(
+        "distance_offsets requires [m, yaw, pitch] in increasing distance order");
+    distance_offsets_.emplace_back(row[0], row[1] / 57.3, row[2] / 57.3);
   }
-  distance_offsets_orig_ = distance_offsets_;  // 保存原始表，供 reset 用
-  // // 确保偏移量按距离升序排序
-  // std::sort(distance_offsets_.begin(), distance_offsets_.end(), 
-  //           [](const auto & a, const auto & b) { return std::get<0>(a) < std::get<0>(b); });
-
-  fire_thresh_ = tools::read<double>(yaml, "fire_thresh");
-  decision_speed_ = tools::read<double>(yaml, "decision_speed");
-  high_speed_delay_time_ = tools::read<double>(yaml, "high_speed_delay_time");
-  low_speed_delay_time_ = tools::read<double>(yaml, "low_speed_delay_time");
-
-  setup_yaw_solver(config_path);
-  setup_pitch_solver(config_path);
+  if (distance_offsets_.empty()) throw std::invalid_argument("Empty distance_offsets");
+  distance_offsets_orig_ = distance_offsets_;
+  fire_thresh_ = nonnegative(yaml, "fire_thresh");
+  decision_speed_ = nonnegative(yaml, "decision_speed");
+  high_speed_delay_time_ = nonnegative(yaml, "high_speed_delay_time");
+  low_speed_delay_time_ = nonnegative(yaml, "low_speed_delay_time");
+  if (std::max(high_speed_delay_time_, low_speed_delay_time_) > 1)
+    throw std::invalid_argument("MPC delays are measured in seconds, expected [0, 1]");
+  yaw_solver_ = make_solver(yaml, "yaw");
+  pitch_solver_ = make_solver(yaml, "pitch");
+  tools::logger()->info("[MPC] auto_fire={} (startup setting)", auto_fire_);
 }
 
 Plan Planner::plan(Target target, double bullet_speed)
 {
   std::lock_guard<std::mutex> lock(plan_mutex_);
-  bullet_speed = usable_bullet_speed(bullet_speed);
+  if (!valid_speed(bullet_speed) || target.diverged()) return {};
 
   // 2. Get trajectory
   double yaw0;
@@ -95,23 +100,26 @@ Plan Planner::plan(Target target, double bullet_speed)
     return {false};
   }
 
+  if (!traj.allFinite() || !std::isfinite(yaw0)) return {};
+
   // 3. Solve yaw
   Eigen::VectorXd x0(2);
   x0 << traj(0, 0), traj(1, 0);
-  tiny_set_x0(yaw_solver_, x0);
+  if (tiny_set_x0(yaw_solver_.get(), x0) != 0) return {};
 
   yaw_solver_->work->Xref = traj.block(0, 0, 2, HORIZON);
-  tiny_solve(yaw_solver_);
+  const bool yaw_ok = tiny_solve(yaw_solver_.get()) == 0 && yaw_solver_->solution->solved;
 
   // 4. Solve pitch
   x0 << traj(2, 0), traj(3, 0);
-  tiny_set_x0(pitch_solver_, x0);
+  if (tiny_set_x0(pitch_solver_.get(), x0) != 0) return {};
 
   pitch_solver_->work->Xref = traj.block(2, 0, 2, HORIZON);
-  tiny_solve(pitch_solver_);
+  const bool pitch_ok = tiny_solve(pitch_solver_.get()) == 0 && pitch_solver_->solution->solved;
 
   Plan plan;
-  plan.control = true;
+  plan.converged = yaw_ok && pitch_ok;
+  plan.control = plan.converged;
 
   plan.target_yaw = tools::limit_rad(traj(0, HALF_HORIZON) + yaw0);
   plan.target_pitch = traj(2, HALF_HORIZON);
@@ -124,8 +132,14 @@ Plan Planner::plan(Target target, double bullet_speed)
   plan.pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
   plan.pitch_acc = pitch_solver_->work->u(0, HALF_HORIZON);
 
-  auto shoot_offset_ = 2;
+  if (
+    !std::isfinite(plan.target_yaw) || !std::isfinite(plan.target_pitch) ||
+    !std::isfinite(plan.yaw) || !std::isfinite(plan.yaw_vel) || !std::isfinite(plan.yaw_acc) ||
+    !std::isfinite(plan.pitch) || !std::isfinite(plan.pitch_vel) || !std::isfinite(plan.pitch_acc))
+    return {};
+  constexpr int shoot_offset_ = 2;
   plan.fire =
+    auto_fire_ && plan.converged &&
     std::hypot(
       traj(0, HALF_HORIZON + shoot_offset_) - yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset_),
       traj(2, HALF_HORIZON + shoot_offset_) -
@@ -135,16 +149,21 @@ Plan Planner::plan(Target target, double bullet_speed)
 
 Plan Planner::plan(std::optional<Target> target, double bullet_speed)
 {
-  if (!target.has_value()) return {false}; //c++聚合初始化,plan的数据字段均为false或0
+  if (!target || target->diverged() || !valid_speed(bullet_speed)) return {};
+  const auto now = std::chrono::steady_clock::now();
+  const auto age = now - target->timestamp();
+  if (age < 0ms || age >= 100ms) return {};
 
   double delay_time =
-    std::abs(target->ekf_x()[7]) > decision_speed_ ? high_speed_delay_time_ : low_speed_delay_time_;
+    std::abs(target->ekf().x[7]) > decision_speed_ ? high_speed_delay_time_ : low_speed_delay_time_;
 
-  auto future = std::chrono::steady_clock::now() + std::chrono::microseconds(int(delay_time * 1e6));
+  auto future = now + std::chrono::microseconds(int(delay_time * 1e6));
 
   target->predict(future);
 
-  return plan(*target, bullet_speed);
+  auto result = plan(std::move(*target), bullet_speed);
+  if (std::chrono::steady_clock::now() - now + age >= 100ms) return {};
+  return result;
 }
 
 AimPreview Planner::preview(
@@ -152,8 +171,9 @@ AimPreview Planner::preview(
   std::chrono::steady_clock::time_point now) const
 {
   AimPreview result;
+  if (target.diverged() || !valid_speed(bullet_speed) || now < frame_time) return result;
   result.frame_age_s = tools::delta_time(now, frame_time);
-  result.angular_velocity = target.ekf_x()[7];
+  result.angular_velocity = target.ekf().x[7];
   result.delay_s = std::abs(result.angular_velocity) > decision_speed_
                      ? high_speed_delay_time_ : low_speed_delay_time_;
 
@@ -163,7 +183,7 @@ AimPreview Planner::preview(
     const auto current_armors = target.armor_xyza_list();
     const auto future = now + std::chrono::microseconds(int(result.delay_s * 1e6));
     target.predict(future);
-    result.fly_time_s = predict_flight(target, usable_bullet_speed(bullet_speed));
+    result.fly_time_s = predict_flight(target, bullet_speed);
     const auto armor = closest_armor(target);
     result.xyza = armor.xyza;
     result.current_xyza = current_armors.at(armor.index);
@@ -175,50 +195,40 @@ AimPreview Planner::preview(
   return result;
 }
 
-void Planner::setup_yaw_solver(const std::string & config_path)
+void Planner::SolverDeleter::operator()(TinySolver * solver) const
 {
-  auto yaml = tools::load(config_path);
-  auto max_yaw_acc = tools::read<double>(yaml, "max_yaw_acc");
-  auto Q_yaw = tools::read<std::vector<double>>(yaml, "Q_yaw");
-  auto R_yaw = tools::read<std::vector<double>>(yaml, "R_yaw");
-
-  Eigen::MatrixXd A{{1, DT}, {0, 1}};
-  Eigen::MatrixXd B{{0}, {DT}};
-  Eigen::VectorXd f{{0, 0}};
-  Eigen::Matrix<double, 2, 1> Q(Q_yaw.data());
-  Eigen::Matrix<double, 1, 1> R(R_yaw.data());
-  tiny_setup(&yaw_solver_, A, B, f, Q.asDiagonal(), R.asDiagonal(), 1.0, 2, 1, HORIZON, 0);
-
-  Eigen::MatrixXd x_min = Eigen::MatrixXd::Constant(2, HORIZON, -1e17);
-  Eigen::MatrixXd x_max = Eigen::MatrixXd::Constant(2, HORIZON, 1e17);
-  Eigen::MatrixXd u_min = Eigen::MatrixXd::Constant(1, HORIZON - 1, -max_yaw_acc);
-  Eigen::MatrixXd u_max = Eigen::MatrixXd::Constant(1, HORIZON - 1, max_yaw_acc);
-  tiny_set_bound_constraints(yaw_solver_, x_min, x_max, u_min, u_max);
-
-  yaw_solver_->settings->max_iter = 10;
+  delete solver->solution;
+  delete solver->cache;
+  delete solver->settings;
+  delete solver->work;
+  delete solver;
 }
 
-void Planner::setup_pitch_solver(const std::string & config_path)
+Planner::SolverPtr Planner::make_solver(const YAML::Node & yaml, const std::string & axis)
 {
-  auto yaml = tools::load(config_path);
-  auto max_pitch_acc = tools::read<double>(yaml, "max_pitch_acc");
-  auto Q_pitch = tools::read<std::vector<double>>(yaml, "Q_pitch");
-  auto R_pitch = tools::read<std::vector<double>>(yaml, "R_pitch");
-
+  const double limit = nonnegative(yaml, "max_" + axis + "_acc");
+  const auto q = yaml["Q_" + axis].as<std::vector<double>>();
+  const auto r = yaml["R_" + axis].as<std::vector<double>>();
+  if (
+    limit <= 0 || q.size() != 2 || r.size() != 1 || !std::isfinite(q[0]) || !std::isfinite(q[1]) ||
+    !std::isfinite(r[0]) || q[0] < 0 || q[1] < 0 || r[0] <= 0)
+    throw std::invalid_argument("Invalid MPC weights or limit for " + axis);
   Eigen::MatrixXd A{{1, DT}, {0, 1}};
   Eigen::MatrixXd B{{0}, {DT}};
-  Eigen::VectorXd f{{0, 0}};
-  Eigen::Matrix<double, 2, 1> Q(Q_pitch.data());
-  Eigen::Matrix<double, 1, 1> R(R_pitch.data());
-  tiny_setup(&pitch_solver_, A, B, f, Q.asDiagonal(), R.asDiagonal(), 1.0, 2, 1, HORIZON, 0);
-
-  Eigen::MatrixXd x_min = Eigen::MatrixXd::Constant(2, HORIZON, -1e17);
-  Eigen::MatrixXd x_max = Eigen::MatrixXd::Constant(2, HORIZON, 1e17);
-  Eigen::MatrixXd u_min = Eigen::MatrixXd::Constant(1, HORIZON - 1, -max_pitch_acc);
-  Eigen::MatrixXd u_max = Eigen::MatrixXd::Constant(1, HORIZON - 1, max_pitch_acc);
-  tiny_set_bound_constraints(pitch_solver_, x_min, x_max, u_min, u_max);
-
-  pitch_solver_->settings->max_iter = 10;
+  Eigen::VectorXd f = Eigen::Vector2d::Zero();
+  Eigen::Vector2d Q(q.data());
+  Eigen::Matrix<double, 1, 1> R(r.data());
+  TinySolver * raw = nullptr;
+  const int status =
+    tiny_setup(&raw, A, B, f, Q.asDiagonal(), R.asDiagonal(), 1.0, 2, 1, HORIZON, 0);
+  SolverPtr solver(raw);
+  if (status != 0 || !solver) throw std::runtime_error("MPC setup failed for " + axis);
+  const Eigen::MatrixXd xmax = Eigen::MatrixXd::Constant(2, HORIZON, 1e17);
+  const Eigen::MatrixXd umax = Eigen::MatrixXd::Constant(1, HORIZON - 1, limit);
+  if (tiny_set_bound_constraints(raw, -xmax, xmax, -umax, umax) != 0)
+    throw std::runtime_error("MPC bounds failed for " + axis);
+  solver->settings->max_iter = 10;
+  return solver;
 }
 
 Eigen::Matrix<double, 2, 1> Planner::aim(const Target & target, double bullet_speed)
@@ -241,14 +251,14 @@ Trajectory Planner::get_trajectory(Target & target, double yaw0, double bullet_s
 {
   Trajectory traj;
 
-  target.predict(-DT * (HALF_HORIZON + 1));
+  target.advance_preview_state(-DT * (HALF_HORIZON + 1));
   auto yaw_pitch_last = aim(target, bullet_speed);
 
-  target.predict(DT);  // [0] = -HALF_HORIZON * DT -> [HHALF_HORIZON] = 0
+  target.advance_preview_state(DT);  // [0] = -HALF_HORIZON * DT -> [HHALF_HORIZON] = 0
   auto yaw_pitch = aim(target, bullet_speed);
 
   for (int i = 0; i < HORIZON; i++) {
-    target.predict(DT);
+    target.advance_preview_state(DT);
     auto yaw_pitch_next = aim(target, bullet_speed);
 
     auto yaw_vel = tools::limit_rad(yaw_pitch_next(0) - yaw_pitch_last(0)) / (2 * DT);

@@ -52,6 +52,7 @@ YOLOV5::YOLOV5(const std::string & config_path, bool debug)
   model = ppp.build();
   compiled_model_ = core_.compile_model(
     model, device_, ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+  infer_request_ = compiled_model_.create_infer_request();
 }
 
 std::list<Armor> YOLOV5::detect(const cv::Mat & raw_img, int frame_count)
@@ -61,17 +62,19 @@ std::list<Armor> YOLOV5::detect(const cv::Mat & raw_img, int frame_count)
     return std::list<Armor>();
   }
 
-  cv::Mat bgr_img;
+  std::lock_guard<std::mutex> lock(inference_mutex_);
+  cv::Mat bgr_img = raw_img;
   if (use_roi_) {
-    if (roi_.width == -1) {  // -1 表示该维度不裁切
-      roi_.width = raw_img.cols;
+    auto rect = roi_;
+    if (rect.width == -1) rect.width = raw_img.cols - rect.x;
+    if (rect.height == -1) rect.height = raw_img.rows - rect.y;
+    if (
+      rect.x < 0 || rect.y < 0 || rect.width <= 0 || rect.height <= 0 ||
+      rect.width > raw_img.cols - rect.x || rect.height > raw_img.rows - rect.y) {
+      tools::logger()->warn("Invalid detection ROI");
+      return {};
     }
-    if (roi_.height == -1) {  // -1 表示该维度不裁切
-      roi_.height = raw_img.rows;
-    }
-    bgr_img = raw_img(roi_);
-  } else {
-    bgr_img = raw_img;
+    bgr_img = raw_img(rect);
   }
 
   auto x_scale = static_cast<double>(640) / bgr_img.rows;
@@ -80,20 +83,20 @@ std::list<Armor> YOLOV5::detect(const cv::Mat & raw_img, int frame_count)
   auto h = static_cast<int>(bgr_img.rows * scale);
   auto w = static_cast<int>(bgr_img.cols * scale);
 
-  // preproces
-  auto input = cv::Mat(640, 640, CV_8UC3, cv::Scalar(0, 0, 0));
-  auto roi = cv::Rect(0, 0, w, h);
-  cv::resize(bgr_img, input(roi), {w, h});
-  ov::Tensor input_tensor(ov::element::u8, {1, 640, 640, 3}, input.data);
-
-  // infer
-  auto infer_request = compiled_model_.create_infer_request();
-  infer_request.set_input_tensor(input_tensor);
-  infer_request.infer();
-
-  // postprocess
-  auto output_tensor = infer_request.get_output_tensor();
+  // Resize into the request-owned tensor. Clear padding even if the source size changes.
+  auto tensor = infer_request_.get_input_tensor();
+  cv::Mat input(640, 640, CV_8UC3, tensor.data<uint8_t>());
+  if (w <= 0 || h <= 0 || bgr_img.type() != CV_8UC3) return {};
+  if (w < 640) input.colRange(w, 640).setTo(0);
+  if (h < 640) input.rowRange(h, 640).setTo(0);
+  cv::resize(bgr_img, input(cv::Rect(0, 0, w, h)), {w, h});
+  infer_request_.infer();
+  auto output_tensor = infer_request_.get_output_tensor();
   auto output_shape = output_tensor.get_shape();
+  if (
+    output_shape.size() != 3 || output_shape[0] != 1 || output_shape[2] < 22 ||
+    output_tensor.get_element_type() != ov::element::f32)
+    throw std::runtime_error("Unexpected YOLOv5 output layout");
   cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
 
   return parse(scale, output, raw_img, frame_count);
@@ -111,7 +114,7 @@ std::list<Armor> YOLOV5::parse(
     double score = output.at<float>(r, 8);
     score = sigmoid(score);
 
-    if (score < score_threshold_) continue;
+    if (!std::isfinite(score) || score < score_threshold_) continue;
 
     std::vector<cv::Point2f> armor_key_points;
 
@@ -147,6 +150,11 @@ std::list<Armor> YOLOV5::parse(
       if (armor_key_points[i].y > max_y) max_y = armor_key_points[i].y;
     }
 
+    if (!std::all_of(armor_key_points.begin(), armor_key_points.end(), [&](const auto & p) {
+          return std::isfinite(p.x) && std::isfinite(p.y) && std::abs(p.x) < 2.0 * bgr_img.cols &&
+                 std::abs(p.y) < 2.0 * bgr_img.rows;
+        }))
+      continue;
     cv::Rect rect(min_x, min_y, max_x - min_x, max_y - min_y);
 
     color_ids.emplace_back(_color_id);
@@ -262,6 +270,7 @@ double YOLOV5::sigmoid(double x)
 std::list<Armor> YOLOV5::postprocess(
   double scale, cv::Mat & output, const cv::Mat & bgr_img, int frame_count)
 {
+  std::lock_guard<std::mutex> lock(inference_mutex_);
   return parse(scale, output, bgr_img, frame_count);
 }
 

@@ -1,5 +1,8 @@
 #include "gimbal.hpp"
 
+#include <cmath>
+#include <stdexcept>
+
 #include "tools/crc.hpp"
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
@@ -10,6 +13,7 @@ namespace io
 Gimbal::Gimbal(const std::string & config_path)
 {
   auto yaml = tools::load(config_path);
+  if (yaml["auto_fire"]) auto_fire_ = yaml["auto_fire"].as<bool>();
   auto com_port = tools::read<std::string>(yaml, "com_port");
   auto baud_rate = tools::read<int>(yaml, "baud_rate");
   try {
@@ -20,15 +24,18 @@ Gimbal::Gimbal(const std::string & config_path)
     serial_.open();
   } catch (const std::exception & e) {
     tools::logger()->error("[Gimbal] Failed to open serial: {}", e.what());
-    exit(1);
+    throw;
   }
 
   thread_ = std::thread(&Gimbal::read_thread, this);
 
+  if (!queue_.try_pop(data_ahead_, 2000) || !queue_.try_pop(data_behind_, 2000)) {
+    quit_ = true;
+    thread_.join();
+    serial_.close();
+    throw std::runtime_error("No valid initial gimbal pose");
+  }
   tools::logger()->info("[Gimbal] Initialized successfully.");
-    // 等待电控送来前两帧姿态，初始化插值用的前后帧（仿 CBoard::imu_at）
-  queue_.pop(data_ahead_);
-  queue_.pop(data_behind_);
 }
 
 Gimbal::~Gimbal()
@@ -66,47 +73,51 @@ std::string Gimbal::str(GimbalMode mode) const
   }
 }
 
-Eigen::Quaterniond Gimbal::q(std::chrono::steady_clock::time_point t)
+std::optional<Eigen::Quaterniond> Gimbal::try_q(std::chrono::steady_clock::time_point t)
 {
-  // 按时间取姿态：从队列里找 t 时刻前后的两帧，四元数插值。
-  // 消除"用最新姿态解释滞后图像"的时间错位 —— 云台一动，静止目标不再被算成在动。
-  if (std::get<1>(data_behind_) < t) data_ahead_ = data_behind_;
-
-  while (true) {
-    queue_.pop(data_behind_);
-    if (std::get<1>(data_behind_) > t) break;
+  using namespace std::chrono;
+  // A single camera consumer owns this bracket. Reuse it for adjacent frames.
+  const auto deadline = steady_clock::now() + milliseconds(50);
+  while (std::get<1>(data_behind_) < t) {
+    auto remaining = duration_cast<milliseconds>(deadline - steady_clock::now()).count();
+    decltype(data_behind_) next;
+    if (remaining <= 0 || !queue_.try_pop(next, static_cast<int>(remaining))) return std::nullopt;
+    if (std::get<1>(next) <= std::get<1>(data_behind_)) continue;
     data_ahead_ = data_behind_;
+    data_behind_ = next;
   }
-
-  Eigen::Quaterniond q_a = std::get<0>(data_ahead_).normalized();
-  Eigen::Quaterniond q_b = std::get<0>(data_behind_).normalized();
-  auto t_a = std::get<1>(data_ahead_);
-  auto t_b = std::get<1>(data_behind_);
-  auto t_c = t;
-  std::chrono::duration<double> t_ab = t_b - t_a;
-  std::chrono::duration<double> t_ac = t_c - t_a;
-
-  auto k = t_ac / t_ab;
-  Eigen::Quaterniond q_c = q_a.slerp(k, q_b).normalized();
-  return q_c;
+  const auto & [qa, ta] = data_ahead_;
+  const auto & [qb, tb] = data_behind_;
+  if (t < ta || tb <= ta || tb - ta > milliseconds(100)) return std::nullopt;
+  const double fraction = duration<double>(t - ta).count() / duration<double>(tb - ta).count();
+  return qa.slerp(fraction, qb).normalized();
 }
 
-void Gimbal::send(io::VisionToGimbal VisionToGimbal)
+Eigen::Quaterniond Gimbal::q(std::chrono::steady_clock::time_point t)
 {
-  tx_data_.mode = VisionToGimbal.mode;
-  tx_data_.yaw = VisionToGimbal.yaw;
-  tx_data_.yaw_vel = VisionToGimbal.yaw_vel;
-  tx_data_.yaw_acc = VisionToGimbal.yaw_acc;
-  tx_data_.pitch = VisionToGimbal.pitch;
-  tx_data_.pitch_vel = VisionToGimbal.pitch_vel;
-  tx_data_.pitch_acc = VisionToGimbal.pitch_acc;
-  tx_data_.is_empty = VisionToGimbal.is_empty;
-  tx_data_.shoot = VisionToGimbal.shoot;
-  tx_data_.crc16 = tools::get_crc16(
-    reinterpret_cast<uint8_t *>(&tx_data_), sizeof(tx_data_) - sizeof(tx_data_.crc16));
+  auto pose = try_q(t);
+  if (!pose) throw std::runtime_error("Gimbal pose unavailable for this frame");
+  return *pose;
+}
 
+void Gimbal::send(io::VisionToGimbal packet)
+{
+  std::lock_guard<std::mutex> lock(write_mutex_);
+  if (
+    !std::isfinite(packet.yaw) || !std::isfinite(packet.yaw_vel) ||
+    !std::isfinite(packet.yaw_acc) || !std::isfinite(packet.pitch) ||
+    !std::isfinite(packet.pitch_vel) || !std::isfinite(packet.pitch_acc)) {
+    packet = VisionToGimbal{};
+    packet.is_empty = true;
+  }
+  // Keep the two on-wire indications consistent, also for legacy senders.
+  packet.shoot = auto_fire_ && packet.shoot && packet.mode == 2 && !packet.is_empty;
+  if (packet.mode == 2 && !packet.shoot) packet.mode = 1;
+  packet.crc16 =
+    tools::get_crc16(reinterpret_cast<uint8_t *>(&packet), sizeof(packet) - sizeof(packet.crc16));
   try {
-    serial_.write(reinterpret_cast<uint8_t *>(&tx_data_), sizeof(tx_data_));
+    if (serial_.write(reinterpret_cast<uint8_t *>(&packet), sizeof(packet)) != sizeof(packet))
+      tools::logger()->warn("[Gimbal] Short serial write");
   } catch (const std::exception & e) {
     tools::logger()->warn("[Gimbal] Failed to write serial: {}", e.what());
   }
@@ -116,23 +127,17 @@ void Gimbal::send(
   bool control, bool fire, float yaw, float yaw_vel, float yaw_acc, float pitch, float pitch_vel,
   float pitch_acc, bool is_empty)
 {
-  tx_data_.mode = control ? (fire ? 2 : 1) : 0;
-  tx_data_.yaw = yaw;
-  tx_data_.yaw_vel = yaw_vel;
-  tx_data_.yaw_acc = yaw_acc;
-  tx_data_.pitch = pitch;
-  tx_data_.pitch_vel = pitch_vel;
-  tx_data_.pitch_acc = pitch_acc;
-  tx_data_.is_empty = is_empty;
-  tx_data_.shoot = fire;
-  tx_data_.crc16 = tools::get_crc16(
-    reinterpret_cast<uint8_t *>(&tx_data_), sizeof(tx_data_) - sizeof(tx_data_.crc16));
-
-  try {
-    serial_.write(reinterpret_cast<uint8_t *>(&tx_data_), sizeof(tx_data_));
-  } catch (const std::exception & e) {
-    tools::logger()->warn("[Gimbal] Failed to write serial: {}", e.what());
-  }
+  VisionToGimbal packet{};
+  packet.mode = control ? (fire ? 2 : 1) : 0;
+  packet.yaw = yaw;
+  packet.yaw_vel = yaw_vel;
+  packet.yaw_acc = yaw_acc;
+  packet.pitch = pitch;
+  packet.pitch_vel = pitch_vel;
+  packet.pitch_acc = pitch_acc;
+  packet.is_empty = is_empty;
+  packet.shoot = control && fire;
+  send(packet);
 }
 
 bool Gimbal::read(uint8_t * buffer, size_t size)
@@ -168,8 +173,6 @@ void Gimbal::read_thread()
       continue;
     }
 
-    auto t = std::chrono::steady_clock::now();
-
     if (!read(
           reinterpret_cast<uint8_t *>(&rx_data_) + sizeof(rx_data_.head),
           sizeof(rx_data_) - sizeof(rx_data_.head))) {
@@ -193,9 +196,18 @@ void Gimbal::read_thread()
     float temp_pitch_vel = rx_data_.pitch_vel;
     float temp_bullet_speed = rx_data_.bullet_speed;
     uint8_t temp_mode = rx_data_.mode;
-    int temp_id = rx_data_.id;// 添加id字段
-        
+    int temp_id = rx_data_.id;
+    if (
+      !std::isfinite(temp_yaw) || !std::isfinite(temp_pitch) || !std::isfinite(temp_yaw_vel) ||
+      !std::isfinite(temp_pitch_vel) || !std::isfinite(temp_bullet_speed))
+      continue;
+    const auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(mutex_);
+    if (
+      state_.id != temp_id || static_cast<int>(state_.mode) != temp_mode ||
+      now - state_.received > std::chrono::milliseconds(100))
+      ++state_.generation;
+    state_.received = now;
 
     // 使用临时变量赋值
     state_.yaw = temp_yaw;
@@ -224,11 +236,12 @@ void Gimbal::read_thread()
         tools::logger()->warn("[Gimbal] Invalid mode: {}", temp_mode);
         break;
     }
-      // 将带时间戳的姿态压入队列，供 q(t) 按图像时刻取姿态（消除时间错位）
+    state_.mode = mode_;
+    // 将带时间戳的姿态压入队列，供 q(t) 按图像时刻取姿态（消除时间错位）
     Eigen::Quaterniond q_recv =
       (Eigen::AngleAxisd(temp_yaw, Eigen::Vector3d::UnitZ()) *
        Eigen::AngleAxisd(temp_pitch, Eigen::Vector3d::UnitY())).normalized();
-    queue_.push({q_recv, std::chrono::steady_clock::now()});
+    queue_.push({q_recv, now});
     // // 打印接收云台信息
     // tools::logger()->debug("[Gimbal] Data received successfully. Mode: {}, Yaw: {:.2f}, Pitch: {:.2f},CRC: {}",
     //                 temp_id, static_cast<int>(temp_mode), temp_yaw * 57.3, temp_pitch * 57.3, temp_crc16);
@@ -244,12 +257,13 @@ void Gimbal::reconnect()
   for (int i = 0; i < max_retry_count && !quit_; ++i) {
     tools::logger()->warn("[Gimbal] Reconnecting serial, attempt {}/{}", i + 1, max_retry_count);
     try {
+      std::lock_guard<std::mutex> lock(write_mutex_);
       serial_.close();
-      std::this_thread::sleep_for(std::chrono::seconds(1));
     } catch (...) {
     }
 
     try {
+      std::lock_guard<std::mutex> lock(write_mutex_);
       serial_.open();  // 尝试重新打开
       tools::logger()->info("[Gimbal] Reconnected serial successfully.");
       break;

@@ -1,6 +1,7 @@
 #ifndef IO__DAHENGVISION_HPP
 #define IO__DAHENGVISION_HPP
 
+#include <atomic>
 #include <chrono>
 #include <opencv2/opencv.hpp>
 #include <thread>
@@ -29,10 +30,12 @@ private:
   double exposure_ms_, gamma_;
   GX_DEV_HANDLE handle_;
   int64_t height_, width_;
-  bool quit_, ok_;
+  std::atomic<bool> quit_, ok_;
+  bool sdk_open_ = false;
+  bool usb_open_ = false;
   std::thread capture_thread_;
   std::thread daemon_thread_;
-  tools::ThreadSafeQueue<CameraData> queue_;
+  tools::ThreadSafeQueue<CameraData, true> queue_;
   int vid_, pid_;
 
   void open();

@@ -30,11 +30,11 @@ struct EkfNoise
 class Target
 {
 public:
-  ArmorName name;
-  ArmorType armor_type;
-  ArmorPriority priority;
-  bool jumped;
-  int last_id;  // debug only
+  ArmorName name = ArmorName::not_armor;
+  ArmorType armor_type = ArmorType::small;
+  ArmorPriority priority = ArmorPriority::fifth;
+  bool jumped = false;
+  int last_id = 0;  // debug only
 
   Target() = default;
   Target(
@@ -44,7 +44,10 @@ public:
 
   void predict(std::chrono::steady_clock::time_point t);
   void predict(double dt);
-  void update(const Armor & armor);
+  bool update(const Armor & armor);
+  // Match a frame against a single predicted state before applying any corrections.
+  bool update_frame(const std::vector<const Armor *> & observations, double max_distance);
+  std::chrono::steady_clock::time_point timestamp() const { return t_; }
   void set_ekf_noise(const EkfNoise & noise)
   {
     if (armor_num_ == 4) noise_ = noise;
@@ -63,17 +66,20 @@ public:
   bool checkinit();
 
 private:
+  friend class Planner;
+  // The planner owns a disposable copy and only consumes x, never the covariance.
+  void advance_preview_state(double dt);
+  void apply_motion_constraint();
   EkfNoise noise_;
-  int armor_num_;
-  int switch_count_;
-  int update_count_;
-
-  bool is_switch_, is_converged_;
+  int armor_num_ = 0;
+  int switch_count_ = 0;
+  int update_count_ = 0;
+  bool is_switch_ = false, is_converged_ = false;
 
   tools::ExtendedKalmanFilter ekf_;
   std::chrono::steady_clock::time_point t_;
 
-  void update_ypda(const Armor & armor, int id);  // yaw pitch distance angle
+  bool update_ypda(const Armor & armor, int id);  // yaw pitch distance angle
 
   Eigen::Vector3d h_armor_xyz(const Eigen::VectorXd & x, int id) const;
   Eigen::MatrixXd h_jacobian(const Eigen::VectorXd & x, int id) const;

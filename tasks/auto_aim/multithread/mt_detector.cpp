@@ -42,47 +42,39 @@ MultiThreadDetector::MultiThreadDetector(const std::string & config_path, bool d
 
 void MultiThreadDetector::push(cv::Mat img, std::chrono::steady_clock::time_point t)
 {
+  if (img.empty() || img.type() != CV_8UC3) return;
   auto x_scale = static_cast<double>(640) / img.rows;
   auto y_scale = static_cast<double>(640) / img.cols;
   auto scale = std::min(x_scale, y_scale);
   auto h = static_cast<int>(img.rows * scale);
   auto w = static_cast<int>(img.cols * scale);
 
-  // preproces
-  auto input = cv::Mat(640, 640, CV_8UC3, cv::Scalar(0, 0, 0));
-  auto roi = cv::Rect(0, 0, w, h);
-  cv::resize(img, input(roi), {w, h});
-
-  auto input_port = compiled_model_.input();
+  if (w <= 0 || h <= 0) return;
+  // The asynchronous request must own its input until wait() has completed.
   auto infer_request = compiled_model_.create_infer_request();
-  ov::Tensor input_tensor(ov::element::u8, {1, 640, 640, 3}, input.data);
-
-  infer_request.set_input_tensor(input_tensor);
+  auto tensor = infer_request.get_input_tensor();
+  cv::Mat input(640, 640, CV_8UC3, tensor.data<uint8_t>());
+  input.setTo(0);
+  cv::resize(img, input(cv::Rect(0, 0, w, h)), {w, h});
   infer_request.start_async();
   queue_.push({img.clone(), t, std::move(infer_request)});
 }
 
 std::tuple<std::list<Armor>, std::chrono::steady_clock::time_point> MultiThreadDetector::pop()
 {
-  auto [img, t, infer_request] = queue_.pop();
-  infer_request.wait();
-
-  // postprocess
-  auto output_tensor = infer_request.get_output_tensor();
-  auto output_shape = output_tensor.get_shape();
-  cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
-  auto x_scale = static_cast<double>(640) / img.rows;
-  auto y_scale = static_cast<double>(640) / img.cols;
-  auto scale = std::min(x_scale, y_scale);
-  auto armors = yolo_.postprocess(scale, output, img, 0);  //暂不支持ROI
-
+  auto [img, armors, t] = debug_pop();
   return {std::move(armors), t};
 }
 
 std::tuple<cv::Mat, std::list<Armor>, std::chrono::steady_clock::time_point>
-MultiThreadDetector::debug_pop()
+MultiThreadDetector::debug_pop(int wait_ms)
 {
-  auto [img, t, infer_request] = queue_.pop();
+  std::tuple<cv::Mat, std::chrono::steady_clock::time_point, ov::InferRequest> frame;
+  if (wait_ms < 0)
+    frame = queue_.pop();
+  else if (!queue_.try_pop(frame, wait_ms))
+    return {};
+  auto & [img, t, infer_request] = frame;
   infer_request.wait();
 
   // postprocess

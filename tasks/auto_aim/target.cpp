@@ -1,6 +1,9 @@
 #include "target.hpp"
 
-#include <numeric>
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <stdexcept>
 
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
@@ -10,19 +13,11 @@ namespace auto_aim
 Target::Target(
   const Armor & armor, std::chrono::steady_clock::time_point t, double radius, int armor_num,
   Eigen::VectorXd P0_dig)
-: name(armor.name),
-  armor_type(armor.type),
-  jumped(false),
-  last_id(0),
-  update_count_(0),
-  armor_num_(armor_num),
-  t_(t),
-  is_switch_(false),
-  is_converged_(false),
-  switch_count_(0)
+: name(armor.name), armor_type(armor.type), priority(armor.priority), armor_num_(armor_num), t_(t)
 {
+  if (armor_num < 2 || armor_num > 4 || P0_dig.size() != 11)
+    throw std::invalid_argument("Invalid target dimensions");
   auto r = radius;
-  priority = armor.priority;
   const Eigen::VectorXd & xyz = armor.xyz_in_world;
   const Eigen::VectorXd & ypr = armor.ypr_in_world;
 
@@ -49,7 +44,8 @@ Target::Target(
   ekf_ = tools::ExtendedKalmanFilter(x0, P0, x_add);  //初始化滤波器（预测量、预测量协方差）
 }
 
-Target::Target(double x, double vyaw, double radius, double h) : armor_num_(4)
+Target::Target(double x, double vyaw, double radius, double h)
+: name(ArmorName::three), armor_num_(4), t_(std::chrono::steady_clock::now())
 {
   Eigen::VectorXd x0{{x, 0, 0, 0, 0, 0, 0, vyaw, radius, 0, h}};
   Eigen::VectorXd P0_dig{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}};
@@ -128,63 +124,81 @@ void Target::predict(double dt)
     return x_prior;
   };
 
-  // 前哨站转速特判
-  if (this->convergened() && this->name == ArmorName::outpost && std::abs(this->ekf_.x[7]) > 2)
-    this->ekf_.x[7] = this->ekf_.x[7] > 0 ? 2.51 : -2.51;
-
+  apply_motion_constraint();
   ekf_.predict(F, Q, f);
 }
 
-void Target::update(const Armor & armor)
+void Target::apply_motion_constraint()
 {
-  // 装甲板匹配
-  int id;
-  auto min_angle_error = 1e10;
-  const std::vector<Eigen::Vector4d> & xyza_list = armor_xyza_list();
-
-  std::vector<std::pair<Eigen::Vector4d, int>> xyza_i_list;
-  for (int i = 0; i < armor_num_; i++) {
-    xyza_i_list.push_back({xyza_list[i], i});
-  }
-
-  std::sort(
-    xyza_i_list.begin(), xyza_i_list.end(),
-    [](const std::pair<Eigen::Vector4d, int> & a, const std::pair<Eigen::Vector4d, int> & b) {
-      Eigen::Vector3d ypd1 = tools::xyz2ypd(a.first.head(3));
-      Eigen::Vector3d ypd2 = tools::xyz2ypd(b.first.head(3));
-      return ypd1[2] < ypd2[2];
-    });
-
-  // 取前3个distance最小的装甲板
-  for (int i = 0; i < 3; i++) {
-    const auto & xyza = xyza_i_list[i].first;
-    Eigen::Vector3d ypd = tools::xyz2ypd(xyza.head(3));
-    auto angle_error = std::abs(tools::limit_rad(armor.ypr_in_world[0] - xyza[3])) +
-                       std::abs(tools::limit_rad(armor.ypd_in_world[0] - ypd[0]));
-
-    if (std::abs(angle_error) < std::abs(min_angle_error)) {
-      id = xyza_i_list[i].second;
-      min_angle_error = angle_error;
-    }
-  }
-
-  if (id != 0) jumped = true;
-
-  if (id != last_id) {
-    is_switch_ = true;
-  } else {
-    is_switch_ = false;
-  }
-
-  if (is_switch_) switch_count_++;
-
-  last_id = id;
-  update_count_++;
-
-  update_ypda(armor, id);
+  if (name == ArmorName::outpost && convergened() && std::abs(ekf_.x[7]) > 2)
+    ekf_.x[7] = ekf_.x[7] > 0 ? 2.51 : -2.51;
 }
 
-void Target::update_ypda(const Armor & armor, int id)
+void Target::advance_preview_state(double dt)
+{
+  apply_motion_constraint();
+  for (int i = 0; i <= 6; i += 2) ekf_.x[i] += dt * ekf_.x[i + 1];
+  ekf_.x[6] = tools::limit_rad(ekf_.x[6]);
+}
+
+bool Target::update(const Armor & armor)
+{
+  return update_frame({&armor}, std::numeric_limits<double>::infinity());
+}
+
+bool Target::update_frame(const std::vector<const Armor *> & observations, double max_distance)
+{
+  if (observations.empty() || armor_num_ == 0 || !(max_distance > 0)) return false;
+  const auto plates = armor_xyza_list();
+  std::array<int, 4> order{0, 1, 2, 3};
+  std::stable_sort(order.begin(), order.begin() + armor_num_, [&](int a, int b) {
+    return plates[a].head<3>().squaredNorm() < plates[b].head<3>().squaredNorm();
+  });
+
+  struct Match
+  {
+    const Armor * armor = nullptr;
+    double score = std::numeric_limits<double>::infinity();
+  };
+  std::array<Match, 4> matches{};
+  for (const auto * armor : observations) {
+    if (
+      !armor || armor->name != name || armor->type != armor_type ||
+      !armor->xyz_in_world.allFinite() || !armor->ypd_in_world.allFinite() ||
+      !armor->ypr_in_world.allFinite() || armor->ypd_in_world[2] <= 0)
+      continue;
+    int best = -1;
+    double score = std::numeric_limits<double>::infinity();
+    for (int i = 0; i < std::min(3, armor_num_); ++i) {
+      const int id = order[i];
+      const auto & plate = plates[id];
+      const auto ypd = tools::xyz2ypd(plate.head<3>());
+      const double error = std::abs(tools::limit_rad(armor->ypr_in_world[0] - plate[3])) +
+                           std::abs(tools::limit_rad(armor->ypd_in_world[0] - ypd[0]));
+      if (error < score) {
+        best = id;
+        score = error;
+      }
+    }
+    // Never force a duplicate measurement onto another plate.
+    if (best < 0 || (armor->xyz_in_world - plates[best].head<3>()).norm() > max_distance) continue;
+    if (score < matches[best].score) matches[best] = {armor, score};
+  }
+
+  bool accepted = false;
+  for (int id = 0; id < armor_num_; ++id) {
+    if (!matches[id].armor || !update_ypda(*matches[id].armor, id)) continue;
+    jumped |= id != 0;
+    is_switch_ = id != last_id;
+    if (is_switch_) ++switch_count_;
+    last_id = id;
+    ++update_count_;
+    accepted = true;
+  }
+  return accepted;
+}
+
+bool Target::update_ypda(const Armor & armor, int id)
 {
   //观测jacobi
   Eigen::MatrixXd H = h_jacobian(ekf_.x, id);
@@ -221,6 +235,7 @@ void Target::update_ypda(const Armor & armor, int id)
   Eigen::VectorXd z{{ypd[0], ypd[1], ypd[2], ypr[0]}};  //获得观测量
 
   ekf_.update(z, H, R, h, z_subtract);
+  return ekf_.last_update_ok;
 }
 
 Eigen::VectorXd Target::ekf_x() const { return ekf_.x; }
@@ -230,6 +245,7 @@ const tools::ExtendedKalmanFilter & Target::ekf() const { return ekf_; }
 std::vector<Eigen::Vector4d> Target::armor_xyza_list() const
 {
   std::vector<Eigen::Vector4d> _armor_xyza_list;
+  _armor_xyza_list.reserve(armor_num_);
 
   for (int i = 0; i < armor_num_; i++) {
     auto angle = tools::limit_rad(ekf_.x[6] + i * 2 * CV_PI / armor_num_);
@@ -241,6 +257,7 @@ std::vector<Eigen::Vector4d> Target::armor_xyza_list() const
 
 bool Target::diverged() const
 {
+  if (ekf_.x.size() != 11 || !ekf_.x.allFinite() || !ekf_.P.allFinite()) return true;
   auto r_ok = ekf_.x[8] > 0.05 && ekf_.x[8] < 0.5;
   auto l_ok = ekf_.x[8] + ekf_.x[9] > 0.05 && ekf_.x[8] + ekf_.x[9] < 0.5;
 

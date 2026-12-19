@@ -82,9 +82,10 @@ int main(int argc, char * argv[])
     while (!exiter.exit()) {
       if (mode.load() == io::Mode::auto_aim) {
         camera.read(img, t);
-        detector.push(img, t);
-      } else
-        continue;
+        if (!img.empty()) detector.push(img, t);
+      } else {
+        std::this_thread::sleep_for(5ms);
+      }
     }
   });
 
@@ -100,8 +101,17 @@ int main(int argc, char * argv[])
 
     /// 自瞄
     if (mode.load() == io::Mode::auto_aim) {
-      auto [img, armors, t] = detector.debug_pop();
-      Eigen::Quaterniond q = gimbal.q(t - 1ms);  // 使用正确的q()方法获取四元数
+      auto [img, armors, t] = detector.debug_pop(100);
+      if (img.empty()) {
+        commandgener.push({}, std::chrono::steady_clock::now(), 0, Eigen::Vector3d::Zero());
+        continue;
+      }
+      const auto pose = gimbal.try_q(t - 1ms);
+      if (!pose) {
+        commandgener.push({}, t, 0, Eigen::Vector3d::Zero());
+        continue;
+      }
+      const auto & q = *pose;
 
       // recorder.record(img, q, t);
 
@@ -110,12 +120,14 @@ int main(int argc, char * argv[])
       Eigen::Vector3d ypr = tools::eulers(solver.R_gimbal2world(), 2, 1, 0);
 
       auto targets = tracker.track(armors, t);
-      
+      if (tracker.state() != "tracking") targets.clear();
+
       commandgener.push(targets, t, gimbal.state().bullet_speed, ypr);  // 发送给决策线程
     }
 
-    else
-      continue;
+    else {
+      std::this_thread::sleep_for(5ms);
+    }
   }
 
   detect_thread.join();// 等待自瞄线程结束

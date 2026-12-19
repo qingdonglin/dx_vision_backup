@@ -47,7 +47,8 @@ private:
   std::mutex mtx_;
   std::condition_variable cv_;
   std::thread thread_;
-  bool stop_, debug_;
+  std::atomic<bool> stop_{false};
+  bool debug_;
 
   void generate_command();
 };

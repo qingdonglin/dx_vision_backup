@@ -3,6 +3,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <cmath>
+#include <numeric>
 #include <stdexcept>
 #include <tuple>
 
@@ -70,20 +71,35 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
       tools::logger()->warn("[Tracker] invalid ekf_noise, using defaults: {}", e.what());
     }
   }
-  enemy_color_ = (yaml["enemy_color"].as<std::string>() == "red") ? Color::red : Color::blue; 
+  const auto color = yaml["enemy_color"].as<std::string>();
+  if (color != "red" && color != "blue") throw std::invalid_argument("Invalid enemy_color");
+  configured_color_ = enemy_color_ = color == "red" ? Color::red : Color::blue;
+  if (yaml["max_match_distance_m"]) match_distance_ = yaml["max_match_distance_m"].as<double>();
+  if (!std::isfinite(match_distance_) || match_distance_ <= 0)
+    throw std::invalid_argument("Invalid max_match_distance_m");
   min_detect_count_ = yaml["min_detect_count"].as<int>();
   max_temp_lost_count_ = yaml["max_temp_lost_count"].as<int>();
   outpost_max_temp_lost_count_ = yaml["outpost_max_temp_lost_count"].as<int>();
   normal_temp_lost_count_ = max_temp_lost_count_;
-  
+  if (min_detect_count_ < 1 || max_temp_lost_count_ < 0 || outpost_max_temp_lost_count_ < 0)
+    throw std::invalid_argument("Invalid tracker counts");
+
   // 从配置文件读取相机矩阵并计算图像中心坐标
   auto camera_matrix_data = yaml["camera_matrix"].as<std::vector<double>>();
+  if (camera_matrix_data.size() != 9) throw std::invalid_argument("Invalid camera_matrix");
   double cx = camera_matrix_data[2]; // 相机矩阵的第3个元素为图像中心x坐标
   double cy = camera_matrix_data[5]; // 相机矩阵的第6个元素为图像中心y坐标
   img_center_ = cv::Point2f(cx, cy);
 }
 
 std::string Tracker::state() const { return state_; }
+
+void Tracker::reset()
+{
+  state_ = pre_state_ = "lost";
+  detect_count_ = temp_lost_count_ = 0;
+  target_ = Target{};
+}
 
 void Tracker::refresh_noise()
 {
@@ -108,40 +124,34 @@ void Tracker::refresh_noise()
   }
 }
 
-std::list<Target> Tracker::track(
+void Tracker::prepare(
   std::list<Armor> & armors, std::chrono::steady_clock::time_point t, int id, bool use_enemy_color)
 {
   refresh_noise();
-  auto dt = tools::delta_time(t, last_timestamp_);
+  const auto previous_color = enemy_color_;
+  if (use_enemy_color) set_enemy_color(id);
+  const auto dt = tools::delta_time(t, last_timestamp_);
   last_timestamp_ = t;
-  set_enemy_color(id);
-  
-  // 时间间隔过长，说明可能发生了相机离线
-  if (state_ != "lost" && dt > 0.1) {
-    tools::logger()->warn("[Tracker] Large dt: {:.3f}s", dt);
-    state_ = "lost";
+  if (state_ != "lost" && (dt <= 0 || dt > 0.1 || previous_color != enemy_color_)) {
+    state_ = pre_state_ = "lost";
+    detect_count_ = temp_lost_count_ = 0;
   }
-  // 过滤掉非我方装甲板
-  armors.remove_if([&](const auto_aim::Armor & a) { return a.color != enemy_color_; });
-
-  // 过滤前哨站顶部装甲板
-  // armors.remove_if([this](const auto_aim::Armor & a) {
-  //   return a.name == ArmorName::outpost &&
-  //          solver_.oupost_reprojection_error(a, 27.5 * CV_PI / 180.0) <
-  //            solver_.oupost_reprojection_error(a, -15 * CV_PI / 180.0);
-  // });
-
-  // 优先选择靠近图像中心的装甲板
-  armors.sort([this](const Armor & a, const Armor & b) {
-    auto distance_1 = cv::norm(a.center - img_center_);
-    auto distance_2 = cv::norm(b.center - img_center_);
-    return distance_1 < distance_2;
+  armors.remove_if([&](const Armor & a) {
+    return a.name == ArmorName::not_armor || (use_enemy_color && a.color != enemy_color_) ||
+           !std::isfinite(a.center.x) || !std::isfinite(a.center.y);
   });
+  armors.sort([this](const Armor & a, const Armor & b) {
+    if (a.priority != b.priority) return a.priority < b.priority;
+    const auto da = a.center - img_center_;
+    const auto db = b.center - img_center_;
+    return da.dot(da) < db.dot(db);
+  });
+}
 
-  // 按优先级排序，优先级最高在首位(优先级越高数字越小，1的优先级最高)
-  armors.sort(
-    [](const auto_aim::Armor & a, const auto_aim::Armor & b) { return a.priority < b.priority; });
-
+std::list<Target> Tracker::track(
+  std::list<Armor> & armors, std::chrono::steady_clock::time_point t, int id, bool use_enemy_color)
+{
+  prepare(armors, t, id, use_enemy_color);
   bool found;
   if (state_ == "lost") {
     found = set_target(armors, t);
@@ -181,31 +191,11 @@ std::tuple<omniperception::DetectionResult, std::list<Target>> Tracker::track(
   std::chrono::steady_clock::time_point t,int id, bool use_enemy_color)
 {
   omniperception::DetectionResult switch_target{std::list<Armor>(), t, 0, 0};
-  refresh_noise();
+  prepare(armors, t, id, use_enemy_color);
   omniperception::DetectionResult temp_target{std::list<Armor>(), t, 0, 0};
   if (!detection_queue.empty()) {
     temp_target = detection_queue.front();
   }
-
-  auto dt = tools::delta_time(t, last_timestamp_);
-  last_timestamp_ = t;
-
-  // 时间间隔过长，说明可能发生了相机离线
-  if (state_ != "lost" && dt > 0.1) {
-    tools::logger()->warn("[Tracker] Large dt: {:.3f}s", dt);
-    state_ = "lost";
-  }
-
-  // 优先选择靠近图像中心的装甲板
-  armors.sort([](const Armor & a, const Armor & b) {
-    cv::Point2f img_center(1440 / 2, 1080 / 2);  // TODO
-    auto distance_1 = cv::norm(a.center - img_center);
-    auto distance_2 = cv::norm(b.center - img_center);
-    return distance_1 < distance_2;
-  });
-
-  // 按优先级排序，优先级最高在首位(优先级越高数字越小，1的优先级最高)
-  armors.sort([](const Armor & a, const Armor & b) { return a.priority < b.priority; });
 
   bool found;
   if (state_ == "lost") {
@@ -264,8 +254,9 @@ void Tracker::state_machine(bool found)
   if (state_ == "lost") {
     if (!found) return;
 
-    state_ = "detecting";
     detect_count_ = 1;
+    temp_lost_count_ = 0;
+    state_ = min_detect_count_ == 1 ? "tracking" : "detecting";
   }
 
   else if (state_ == "detecting") {
@@ -282,7 +273,9 @@ void Tracker::state_machine(bool found)
     if (found) return;
 
     temp_lost_count_ = 1;
-    state_ = "temp_lost";
+    const int limit =
+      target_.name == ArmorName::outpost ? outpost_max_temp_lost_count_ : normal_temp_lost_count_;
+    state_ = limit == 0 ? "lost" : "temp_lost";
   }
 
   else if (state_ == "switching") {
@@ -315,7 +308,7 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
   if (armors.empty()) return false;
 
   auto & armor = armors.front();
-  solver_.solve(armor);
+  if (!solver_.solve(armor)) return false;
 
   // 根据兵种优化初始化参数
   auto is_balance = (armor.type == ArmorType::big) &&
@@ -351,48 +344,33 @@ bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock
   target_.set_ekf_noise(noise_);
   target_.predict(t);
 
-  int found_count = 0;
-  double min_x = 1e10;  // 画面最左侧
-  for (const auto & armor : armors) {
-    if (armor.name != target_.name || armor.type != target_.armor_type) continue;
-    found_count++;
-    min_x = armor.center.x < min_x ? armor.center.x : min_x;
-  }
-
-  if (found_count == 0) return false;
-
+  if (target_.diverged()) return false;
+  std::vector<const Armor *> observations;
+  observations.reserve(armors.size());
   for (auto & armor : armors) {
-    if (
-      armor.name != target_.name || armor.type != target_.armor_type
-      //  || armor.center.x != min_x
-    )
-      continue;
-
-    solver_.solve(armor);
-
-    target_.update(armor);
+    if (armor.name == target_.name && armor.type == target_.armor_type && solver_.solve(armor))
+      observations.push_back(&armor);
   }
-
-  return true;
+  // A fixed metric cut on a lone observation discarded legitimate depth changes
+  // in replay. Use the distance limit only for ambiguous same-ID detections.
+  if (observations.size() == 1) return target_.update(*observations.front());
+  return target_.update_frame(observations, match_distance_);
 }
 
-bool Tracker::set_enemy_color(int id){
-  //红方:1-11 蓝方:101-111
+bool Tracker::set_enemy_color(int id)
+{
   if ((id < 1 || id > 11) && (id < 101 || id > 111)) {
-    tools::logger()->warn("[Tracker] Invalid ID {}. Using enemy color from config file.", id);
-    return false; // 无效的id
+    if (!invalid_id_logged_)
+      tools::logger()->warn("[Tracker] Invalid ID {}. Using configured color.", id);
+    invalid_id_logged_ = true;
+    enemy_color_ = configured_color_;
+    return false;
   }
-  if(id<100){
-    enemy_color_ = Color::blue;
-  }
-  else{
-    enemy_color_ = Color::red;
-  }
+  invalid_id_logged_ = false;
+  enemy_color_ = id < 100 ? Color::blue : Color::red;
   return true;
 }
 
-  Color Tracker::get_enemy_color() const{
-    return enemy_color_;
-  }
+Color Tracker::get_enemy_color() const { return enemy_color_; }
 
 }  // namespace auto_aim

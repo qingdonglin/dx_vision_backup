@@ -23,6 +23,7 @@ CommandGener::~CommandGener()
   }
   cv_.notify_all();
   if (thread_.joinable()) thread_.join();
+  gimbal_.send(false, false, 0, 0, 0, 0, 0, 0);
 }
 
 void CommandGener::push(
@@ -37,6 +38,7 @@ void CommandGener::push(
 void CommandGener::generate_command()
 {
   auto t0 = std::chrono::steady_clock::now();
+  bool was_active = false;
   while (!stop_) {
     std::optional<Input> input;
     {
@@ -46,7 +48,8 @@ void CommandGener::generate_command()
       } else
         input = std::nullopt;
     }
-    if (input) {
+    if (input && gimbal_.mode() == io::GimbalMode::AUTO_AIM) {
+      was_active = true;
       //can通信的命令生成
       // auto command = aimer_.aim(input->targets_, input->t, input->bullet_speed);
       // command.shoot = shooter_.shoot(command, aimer_, input->targets_, input->gimbal_pos);
@@ -57,10 +60,10 @@ void CommandGener::generate_command()
       //                                  tools::square(input->targets_.front().ekf_x()[2]));
 
       //串口gimbal命令生成
-      io::VisionToGimbal VisionToGimbal;
+      io::VisionToGimbal VisionToGimbal{};
       auto command = aimer_.aim(input->targets_, input->t, input->bullet_speed);
       bool fire = shooter_.shoot(command, aimer_, input->targets_, input->gimbal_pos);
-      VisionToGimbal.mode = input->targets_.empty() ? 0 : 2;  //0不控制，2控制且开火
+      VisionToGimbal.mode = input->targets_.empty() || !command.control ? 0 : (fire ? 2 : 1);
       VisionToGimbal.yaw = command.yaw;
       VisionToGimbal.pitch = command.pitch;
       VisionToGimbal.shoot = fire;
@@ -96,6 +99,10 @@ void CommandGener::generate_command()
         data["is_empty"] = VisionToGimbal.is_empty;
         plotter_.plot(data);
       }
+    }
+    if ((!input || gimbal_.mode() != io::GimbalMode::AUTO_AIM) && was_active) {
+      gimbal_.send(false, false, 0, 0, 0, 0, 0, 0);
+      was_active = false;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));  //approximately 200Hz
   }
