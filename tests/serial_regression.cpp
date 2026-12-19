@@ -38,7 +38,7 @@ struct Fixture
   std::atomic<float> speed{16.5};
   std::thread sender;
 
-  explicit Fixture(const std::string & path)
+  explicit Fixture(const std::string & path, bool fire_enabled = false)
   {
     check(openpty(&master, &slave, name, nullptr, nullptr) == 0, "openpty");
     termios opts{};
@@ -46,7 +46,7 @@ struct Fixture
     cfmakeraw(&opts);
     check(tcsetattr(slave, TCSANOW, &opts) == 0, "tcsetattr");
     auto root = YAML::LoadFile(path);
-    root["auto_fire"] = false;
+    root["auto_fire"] = fire_enabled;
     root["com_port"] = std::string(name);
     config =
       std::filesystem::temp_directory_path() / ("dx_serial_" + std::to_string(getpid()) + ".yaml");
@@ -102,6 +102,21 @@ struct Fixture
 int main(int argc, char ** argv)
 try {
   if (argc != 2) return 2;
+  {
+    // Even when the configured firing switch is on, assumed speed only allows tracking.
+    Fixture assumed(argv[1], true);
+    assumed.speed = 0;
+    auto_aim::Planner planner(assumed.config.string());
+    io::Gimbal gimbal(assumed.config.string());
+    auto_aim::MpcSession session(gimbal, planner);
+    session.publish({auto_aim::Target(3, 0, 0.2, 0.1)}, true, gimbal.state().generation);
+    bool active = false;
+    for (int i = 0; i < 5 && !active; ++i) {
+      const auto packet = assumed.read_packet();
+      active = packet.mode == 1 && !packet.is_empty && std::abs(packet.pitch) > 1e-3;
+    }
+    check(active && !session.failed(), "assumed speed tracking or fire suppression failed");
+  }
   Fixture test(argv[1]);
   auto_aim::Planner planner(test.config.string());
   io::Gimbal gimbal(test.config.string());
@@ -118,10 +133,12 @@ try {
     const auto epoch = gimbal.state().generation;
     session.publish({auto_aim::Target(3, 0, 0.2, 0.1)}, false, epoch);
     check(test.read_packet().mode == 0, "unconfirmed control");
+    test.speed = 0;
+    std::this_thread::sleep_for(10ms);
     session.publish({auto_aim::Target(3, 0, 0.2, 0.1)}, true, epoch);
     bool active = false;
     for (int i = 0; i < 5 && !active; ++i) active = test.read_packet().mode == 1;
-    check(active, "fresh confirmed input ignored");
+    check(active, "zero-speed feedback prevented tracking");
     for (int i = 0; i < 13; ++i) test.read_packet();
     auto expired = test.read_packet();
     check(expired.mode == 0 && expired.is_empty, "stale target reused");

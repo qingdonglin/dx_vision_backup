@@ -27,8 +27,7 @@ struct MpcFrame
     return target && confirmed && generation == state.generation &&
            state.mode == io::GimbalMode::AUTO_AIM && now >= state.received &&
            now - state.received < 100ms && now >= target->timestamp() &&
-           now - target->timestamp() < 100ms && std::isfinite(state.bullet_speed) &&
-           state.bullet_speed >= 10 && state.bullet_speed <= 25;
+           now - target->timestamp() < 100ms;
   }
 };
 
@@ -88,8 +87,8 @@ private:
       const auto started = Clock::now();
       const bool debug = plotter_ && frame->target && started >= frame->target->timestamp() &&
                          started - frame->target->timestamp() < 100ms;
-      const double planning_speed =
-        debug ? Planner::debug_speed(state.bullet_speed) : state.bullet_speed;
+      // Keep tracking with the original fallback when muzzle speed is absent.
+      const double planning_speed = Planner::debug_speed(state.bullet_speed);
       if (debug || frame->usable(state, started))
         plan = planner_.plan(frame->target, planning_speed);
 
@@ -98,7 +97,11 @@ private:
       const auto now = Clock::now();
       const bool valid =
         !stop_ && frame == std::atomic_load(&latest_) && frame->usable(current, now);
-      const Plan output = valid && plan.converged ? plan : Plan{};
+      Plan output = valid && plan.converged ? plan : Plan{};
+      const bool speed_valid = std::isfinite(state.bullet_speed) && state.bullet_speed >= 10 &&
+                               state.bullet_speed <= 25 && std::isfinite(current.bullet_speed) &&
+                               current.bullet_speed >= 10 && current.bullet_speed <= 25;
+      if (!speed_valid) output.fire = false;
       send(output);
       if (plotter_) plot(*frame, current, plan, output, now, valid, planning_speed);
       std::this_thread::sleep_for(10ms);
@@ -128,6 +131,7 @@ private:
       {"bullet_speed", gs.bullet_speed},
       {"planning_speed", planning_speed},
       {"debug_assumed_speed", int(planning_speed != gs.bullet_speed)},
+      {"gimbal_mode", static_cast<int>(gs.mode)},
       {"output_yaw", output.yaw * deg},
       {"output_pitch", output.pitch * deg},
       {"output_control", int(output.control)},

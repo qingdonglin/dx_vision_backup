@@ -58,7 +58,7 @@ class Planner
 public:
   Eigen::Vector4d debug_xyza = Eigen::Vector4d::Zero();  // legacy, planning thread only
   explicit Planner(const std::string & config_path);
-  // Used only by the debug display and plot. A substitute never authorizes serial output.
+  // Original fallback for prediction and tracking. A substitute never authorizes firing.
   static double debug_speed(double speed);
   bool auto_fire() const { return auto_fire_; }
 

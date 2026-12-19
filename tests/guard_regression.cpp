@@ -182,6 +182,9 @@ void session_checks()
   gs.mode = io::GimbalMode::AUTO_AIM;
   MpcFrame frame{Target(sample(), now, 0.2, 4, Eigen::VectorXd::Ones(11)), true, 0};
   CHECK(frame.usable(gs, now));
+  gs.bullet_speed = 0;
+  CHECK(frame.usable(gs, now));
+  gs.bullet_speed = 16.5;
   CHECK(frame.usable(gs, now + 99ms));
   CHECK(!frame.usable(gs, now + 100ms));
   CHECK(!frame.usable(gs, now - 1ms));
