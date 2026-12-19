@@ -2,6 +2,8 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <cmath>
+#include <stdexcept>
 #include <tuple>
 
 #include "tools/logger.hpp"
@@ -9,8 +11,47 @@
 
 namespace auto_aim
 {
+namespace
+{
+// Parse a complete group before publishing it. A partial save must not mix old and new values.
+EkfNoise parse_noise(const YAML::Node & root)
+{
+  const auto group = root["ekf_noise"];
+  if (!group.IsMap() || group.size() != 8)
+    throw std::invalid_argument("ekf_noise must contain exactly eight fields");
+  auto read = [&](const char * key, bool positive = false) {
+    const auto node = group[key];
+    const double value = node.as<double>();
+    if (!std::isfinite(value) || value < 0 || (positive && value == 0))
+      throw std::invalid_argument(std::string("invalid ekf_noise.") + key);
+    return value;
+  };
+  EkfNoise noise;
+  noise.q_accel = read("q_accel");
+  noise.q_angular_accel = read("q_angular_accel");
+  noise.r_yaw = read("r_yaw", true);
+  noise.r_pitch = read("r_pitch", true);
+  noise.r_distance_base = read("r_distance_base", true);
+  noise.r_distance_scale = read("r_distance_scale");
+  noise.r_angle_base = read("r_angle_base", true);
+  noise.r_angle_scale = read("r_angle_scale");
+  return noise;
+}
+
+void apply_noise(const YAML::Node & root, EkfNoise & current)
+{
+  current = parse_noise(root);
+  tools::logger()->info(
+    "[Tracker] ekf_noise applied: Q(accel={}, angular_accel={}) "
+    "R(yaw={}, pitch={}, distance_base={}, distance_scale={}, angle_base={}, angle_scale={})",
+    current.q_accel, current.q_angular_accel, current.r_yaw, current.r_pitch,
+    current.r_distance_base, current.r_distance_scale, current.r_angle_base, current.r_angle_scale);
+}
+}  // namespace
+
 Tracker::Tracker(const std::string & config_path, Solver & solver)
-: solver_{solver},
+: config_path_(config_path),
+  solver_{solver},
   detect_count_(0),
   temp_lost_count_(0),
   state_{"lost"},
@@ -18,7 +59,17 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
   last_timestamp_(std::chrono::steady_clock::now()),
   omni_target_priority_{ArmorPriority::fifth}
 {
+  std::error_code ec;
+  noise_mtime_ = std::filesystem::last_write_time(config_path_, ec);
+  noise_file_missing_ = bool(ec);
   auto yaml = YAML::LoadFile(config_path);
+  if (yaml["ekf_noise"]) {
+    try {
+      apply_noise(yaml, noise_);
+    } catch (const std::exception & e) {
+      tools::logger()->warn("[Tracker] invalid ekf_noise, using defaults: {}", e.what());
+    }
+  }
   enemy_color_ = (yaml["enemy_color"].as<std::string>() == "red") ? Color::red : Color::blue; 
   min_detect_count_ = yaml["min_detect_count"].as<int>();
   max_temp_lost_count_ = yaml["max_temp_lost_count"].as<int>();
@@ -34,9 +85,33 @@ Tracker::Tracker(const std::string & config_path, Solver & solver)
 
 std::string Tracker::state() const { return state_; }
 
+void Tracker::refresh_noise()
+{
+  const auto now = std::chrono::steady_clock::now();
+  if (now < next_noise_check_) return;
+  next_noise_check_ = now + std::chrono::milliseconds(500);
+  std::error_code ec;
+  const auto stamp = std::filesystem::last_write_time(config_path_, ec);
+  if (ec) {
+    if (!noise_file_missing_)
+      tools::logger()->warn("[Tracker] keeping previous ekf_noise: {}", ec.message());
+    noise_file_missing_ = true;
+    return;
+  }
+  if (!noise_file_missing_ && stamp == noise_mtime_) return;
+  noise_file_missing_ = false;
+  noise_mtime_ = stamp;
+  try {
+    apply_noise(YAML::LoadFile(config_path_), noise_);
+  } catch (const std::exception & e) {
+    tools::logger()->warn("[Tracker] keeping previous ekf_noise: {}", e.what());
+  }
+}
+
 std::list<Target> Tracker::track(
   std::list<Armor> & armors, std::chrono::steady_clock::time_point t, int id, bool use_enemy_color)
 {
+  refresh_noise();
   auto dt = tools::delta_time(t, last_timestamp_);
   last_timestamp_ = t;
   set_enemy_color(id);
@@ -106,6 +181,7 @@ std::tuple<omniperception::DetectionResult, std::list<Target>> Tracker::track(
   std::chrono::steady_clock::time_point t,int id, bool use_enemy_color)
 {
   omniperception::DetectionResult switch_target{std::list<Armor>(), t, 0, 0};
+  refresh_noise();
   omniperception::DetectionResult temp_target{std::list<Armor>(), t, 0, 0};
   if (!detection_queue.empty()) {
     temp_target = detection_queue.front();
@@ -264,6 +340,7 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
   else {
     Eigen::VectorXd P0_dig{{1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1}};
     target_ = Target(armor, t, 0.2, 4, P0_dig);
+    target_.set_ekf_noise(noise_);
   }
 
   return true;
@@ -271,6 +348,7 @@ bool Tracker::set_target(std::list<Armor> & armors, std::chrono::steady_clock::t
 
 bool Tracker::update_target(std::list<Armor> & armors, std::chrono::steady_clock::time_point t)
 {
+  target_.set_ekf_noise(noise_);
   target_.predict(t);
 
   int found_count = 0;

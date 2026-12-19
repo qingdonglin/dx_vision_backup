@@ -3,6 +3,7 @@
 
 #include <Eigen/Dense>
 #include <chrono>
+#include <filesystem>
 #include <list>
 #include <string>
 
@@ -33,6 +34,14 @@ public:
   Color get_enemy_color() const;
 
 private:
+  // Read only on the tracking thread, once per changed file, never in Target::predict().
+  std::string config_path_;
+  std::filesystem::file_time_type noise_mtime_{};
+  std::chrono::steady_clock::time_point next_noise_check_{};
+  bool noise_file_missing_ = false;
+  EkfNoise noise_;
+  void refresh_noise();
+
   Solver & solver_;
   Color enemy_color_;
   int min_detect_count_;

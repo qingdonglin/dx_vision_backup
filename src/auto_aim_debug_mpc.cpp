@@ -151,10 +151,39 @@ int main(int argc, char * argv[])
         tools::draw_points(img, image_points, {0, 255, 0});
       }
 
-      Eigen::Vector4d aim_xyza = planner.debug_xyza;
-      auto image_points =
-        solver.reproject_armor(aim_xyza.head(3), aim_xyza[3], target.armor_type, target.name);
-      tools::draw_points(img, image_points, {0, 0, 255});
+      // Use this camera frame's Target, not a shared point from the plan thread.
+      const auto preview = planner.preview(target, gimbal.state().bullet_speed, t);
+      if (preview.valid) {
+        auto image_points = solver.reproject_armor(
+          preview.xyza.head(3), preview.xyza[3], target.armor_type, target.name);
+        tools::draw_points(img, image_points, {0, 0, 255});
+
+        // Link the same physical plate at frame time and predicted impact time.
+        // Nearest-plate selection may switch plates during rotation.
+        const auto current_points = solver.reproject_armor(
+          preview.current_xyza.head(3), preview.current_xyza[3], target.armor_type, target.name);
+        cv::Point2f from(0, 0), to(0, 0);
+        for (std::size_t i = 0; i < image_points.size(); ++i) {
+          from += current_points[i];
+          to += image_points[i];
+        }
+        from *= 1.0f / current_points.size();
+        to *= 1.0f / image_points.size();
+        cv::arrowedLine(img, from, to, {255, 255, 0}, 2, cv::LINE_AA, 0, 0.2);
+
+        cv::putText(
+          img, fmt::format("Prediction: +{:.0f}ms | w: {:.2f}rad/s",
+                           preview.lead_time_s * 1000, preview.angular_velocity),
+          {10, 65}, cv::FONT_HERSHEY_SIMPLEX, 0.7, {0, 0, 255}, 2);
+        cv::putText(
+          img, fmt::format("age {:.0f} + delay {:.0f} + flight {:.0f} ms",
+                           preview.frame_age_s * 1000, preview.delay_s * 1000,
+                           preview.fly_time_s * 1000),
+          {10, 95}, cv::FONT_HERSHEY_SIMPLEX, 0.65, {0, 255, 255}, 2);
+      } else {
+        cv::putText(img, "Prediction unavailable", {10, 65},
+                    cv::FONT_HERSHEY_SIMPLEX, 0.7, {0, 0, 255}, 2);
+      }
     }
 
     // 显示帧率
