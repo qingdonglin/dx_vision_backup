@@ -37,6 +37,7 @@ struct Fixture
   std::atomic<int> mode{1};
   std::atomic<float> speed{16.5};
   std::thread sender;
+  bool fire_allowed = false;
 
   explicit Fixture(const std::string & path, bool fire_enabled = false)
   {
@@ -47,6 +48,7 @@ struct Fixture
     check(tcsetattr(slave, TCSANOW, &opts) == 0, "tcsetattr");
     auto root = YAML::LoadFile(path);
     root["auto_fire"] = fire_enabled;
+    fire_allowed = fire_enabled;
     root["com_port"] = std::string(name);
     config =
       std::filesystem::temp_directory_path() / ("dx_serial_" + std::to_string(getpid()) + ".yaml");
@@ -93,7 +95,7 @@ struct Fixture
     }
     check(
       tx.head[0] == 'S' && tx.head[1] == 'P' && tools::check_crc16(bytes, sizeof(tx)), "bad CRC");
-    check(!tx.shoot && tx.mode != 2, "auto_fire false bypassed");
+    check(fire_allowed || (!tx.shoot && tx.mode != 2), "auto_fire false bypassed");
     return tx;
   }
 };
@@ -102,10 +104,10 @@ struct Fixture
 int main(int argc, char ** argv)
 try {
   if (argc != 2) return 2;
-  {
-    // Even when the configured firing switch is on, assumed speed only allows tracking.
+  for (float speed : {0.0f, 16.5f}) {
+    // Legacy behavior permits the planner request with actual or fallback speed.
     Fixture assumed(argv[1], true);
-    assumed.speed = 0;
+    assumed.speed = speed;
     auto_aim::Planner planner(assumed.config.string());
     io::Gimbal gimbal(assumed.config.string());
     auto_aim::MpcSession session(gimbal, planner);
@@ -113,9 +115,10 @@ try {
     bool active = false;
     for (int i = 0; i < 5 && !active; ++i) {
       const auto packet = assumed.read_packet();
-      active = packet.mode == 1 && !packet.is_empty && std::abs(packet.pitch) > 1e-3;
+      active = packet.mode == 2 && packet.shoot && !packet.is_empty &&
+               std::abs(packet.pitch) > 1e-3;
     }
-    check(active && !session.failed(), "assumed speed tracking or fire suppression failed");
+    check(active && !session.failed(), "legacy actual/fallback speed request failed");
   }
   Fixture test(argv[1]);
   auto_aim::Planner planner(test.config.string());

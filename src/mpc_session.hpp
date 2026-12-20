@@ -98,10 +98,6 @@ private:
       const bool valid =
         !stop_ && frame == std::atomic_load(&latest_) && frame->usable(current, now);
       Plan output = valid && plan.converged ? plan : Plan{};
-      const bool speed_valid = std::isfinite(state.bullet_speed) && state.bullet_speed >= 10 &&
-                               state.bullet_speed <= 25 && std::isfinite(current.bullet_speed) &&
-                               current.bullet_speed >= 10 && current.bullet_speed <= 25;
-      if (!speed_valid) output.fire = false;
       send(output);
       if (plotter_) plot(*frame, current, plan, output, now, valid, planning_speed);
       std::this_thread::sleep_for(10ms);
