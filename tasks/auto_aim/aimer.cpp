@@ -3,6 +3,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 #include "tools/logger.hpp"
@@ -15,8 +16,28 @@ Aimer::Aimer(const std::string & config_path)
 : left_yaw_offset_(std::nullopt), right_yaw_offset_(std::nullopt)
 {
   auto yaml = YAML::LoadFile(config_path);
-  yaw_offset_ = yaml["yaw_offset"].as<double>() / 57.3;        // degree to rad
-  pitch_offset_ = yaml["pitch_offset"].as<double>() / 57.3;    // degree to rad
+  yaw_offset_ = yaml["yaw_offset"].as<double>() / 57.3;      // degree to rad
+  pitch_offset_ = yaml["pitch_offset"].as<double>() / 57.3;  // degree to rad
+  const auto offsets = yaml["distance_offsets"];
+  if (offsets.IsDefined()) {
+    if (!offsets.IsSequence() || offsets.size() == 0)
+      throw std::invalid_argument("distance_offsets must be a nonempty sequence");
+    for (const auto & row : offsets) {
+      if (!row.IsSequence() || row.size() != 3)
+        throw std::invalid_argument("distance_offsets requires [m, yaw, pitch]");
+      const double distance = row[0].as<double>();
+      const double yaw = row[1].as<double>();
+      const double pitch = row[2].as<double>();
+      if (
+        !std::isfinite(distance) || !std::isfinite(yaw) || !std::isfinite(pitch) || distance < 0 ||
+        (!distance_offsets_.empty() && distance <= distance_offsets_.back()[0]))
+        throw std::invalid_argument(
+          "distance_offsets requires finite values in increasing distance order");
+      distance_offsets_.push_back({distance, yaw / 57.3, pitch / 57.3});
+    }
+    tools::logger()->info(
+      "[Aimer] distance_offsets enabled: {} rows (startup setting)", distance_offsets_.size());
+  }
   comming_angle_ = yaml["comming_angle"].as<double>() / 57.3;  // degree to rad
   leaving_angle_ = yaml["leaving_angle"].as<double>() / 57.3;  // degree to rad
   high_speed_delay_time_ = yaml["high_speed_delay_time"].as<double>();
@@ -117,8 +138,9 @@ io::Command Aimer::aim(
 
   // 计算最终角度
   Eigen::Vector3d final_xyz = debug_aim_point.xyza.head(3);
-  double yaw = std::atan2(final_xyz.y(), final_xyz.x()) + yaw_offset_;
-  double pitch = -(current_traj.pitch + pitch_offset_);  //世界坐标系下pitch向上为负
+  const auto [yaw_offset, pitch_offset] = get_offset_by_distance(final_xyz.head<2>().norm());
+  double yaw = std::atan2(final_xyz.y(), final_xyz.x()) + yaw_offset;
+  double pitch = -(current_traj.pitch + pitch_offset);  //世界坐标系下pitch向上为负
   return {true, false, yaw, pitch};
 }
 
@@ -126,19 +148,39 @@ io::Command Aimer::aim(
   std::list<Target> targets, std::chrono::steady_clock::time_point timestamp, double bullet_speed,
   io::ShootMode shoot_mode, bool to_now)
 {
-  double yaw_offset;
+  std::optional<double> yaw_offset;
   if (shoot_mode == io::left_shoot && left_yaw_offset_.has_value()) {
     yaw_offset = left_yaw_offset_.value();
   } else if (shoot_mode == io::right_shoot && right_yaw_offset_.has_value()) {
     yaw_offset = right_yaw_offset_.value();
-  } else {
-    yaw_offset = yaw_offset_;
   }
 
   auto command = aim(targets, timestamp, bullet_speed, to_now);
-  command.yaw = command.yaw - yaw_offset_ + yaw_offset;
+  // Preserve explicit left/right yaw overrides while retaining distance-based pitch.
+  if (command.control && yaw_offset) {
+    const double distance = debug_aim_point.xyza.head<2>().norm();
+    command.yaw += *yaw_offset - get_offset_by_distance(distance).first;
+  }
 
   return command;
+}
+
+std::pair<double, double> Aimer::get_offset_by_distance(double distance) const
+{
+  if (distance_offsets_.empty()) return {yaw_offset_, pitch_offset_};
+  if (distance <= distance_offsets_.front()[0])
+    return {distance_offsets_.front()[1], distance_offsets_.front()[2]};
+  if (distance >= distance_offsets_.back()[0])
+    return {distance_offsets_.back()[1], distance_offsets_.back()[2]};
+  for (std::size_t i = 1; i < distance_offsets_.size(); ++i) {
+    const auto & near = distance_offsets_[i - 1];
+    const auto & far = distance_offsets_[i];
+    if (distance <= far[0]) {
+      const double ratio = (distance - near[0]) / (far[0] - near[0]);
+      return {near[1] + ratio * (far[1] - near[1]), near[2] + ratio * (far[2] - near[2])};
+    }
+  }
+  return {distance_offsets_.back()[1], distance_offsets_.back()[2]};
 }
 
 AimPoint Aimer::choose_aim_point(const Target & target)

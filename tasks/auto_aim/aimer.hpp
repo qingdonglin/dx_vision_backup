@@ -2,12 +2,16 @@
 #define AUTO_AIM__AIMER_HPP
 
 #include <Eigen/Dense>
+#include <array>
 #include <chrono>
 #include <list>
+#include <optional>
+#include <utility>
+#include <vector>
 
-#include "io/gimbal/gimbal.hpp"
 #include "io/cboard.hpp"
 #include "io/command.hpp"
+#include "io/gimbal/gimbal.hpp"
 #include "target.hpp"
 
 namespace auto_aim
@@ -36,6 +40,8 @@ private:
   double yaw_offset_;
   std::optional<double> left_yaw_offset_, right_yaw_offset_;
   double pitch_offset_;
+  // [horizontal distance in metres, yaw offset in radians, pitch offset in radians].
+  std::vector<std::array<double, 3>> distance_offsets_;
   double comming_angle_;
   double leaving_angle_;
   double lock_id_ = -1;
@@ -44,6 +50,7 @@ private:
   double decision_speed_;
 
   AimPoint choose_aim_point(const Target & target);
+  std::pair<double, double> get_offset_by_distance(double distance) const;
 };
 
 }  // namespace auto_aim
