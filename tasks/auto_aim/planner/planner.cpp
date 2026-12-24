@@ -93,13 +93,14 @@ Plan Planner::plan(Target target, double bullet_speed)
   if (!valid_speed(bullet_speed) || target.diverged()) return {};
 
   // 2. Get trajectory
+  Plan plan;
   double yaw0;
   Trajectory traj;
   try {
     predict_flight(target, bullet_speed);
     debug_xyza = closest_armor(target).xyza;
-    yaw0 = aim(target, bullet_speed)(0);
-    traj = get_trajectory(target, yaw0, bullet_speed);
+    yaw0 = aim(target, bullet_speed).yaw;
+    traj = get_trajectory(target, yaw0, bullet_speed, plan.armor_distance);
   } catch (const std::exception & e) {
     tools::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
     return {false};
@@ -122,7 +123,6 @@ Plan Planner::plan(Target target, double bullet_speed)
   pitch_solver_->work->Xref = traj.block(2, 0, 2, HORIZON);
   const bool pitch_ok = tiny_solve(pitch_solver_.get()) == 0 && pitch_solver_->solution->solved;
 
-  Plan plan;
   plan.converged = yaw_ok && pitch_ok;
   plan.control = plan.converged;
 
@@ -239,7 +239,7 @@ Planner::SolverPtr Planner::make_solver(const YAML::Node & yaml, const std::stri
   return solver;
 }
 
-Eigen::Matrix<double, 2, 1> Planner::aim(const Target & target, double bullet_speed)
+Planner::AimSample Planner::aim(const Target & target, double bullet_speed)
 {
   const auto armor = closest_armor(target).xyza;
   const Eigen::Vector3d xyz = armor.head<3>();
@@ -252,30 +252,33 @@ Eigen::Matrix<double, 2, 1> Planner::aim(const Target & target, double bullet_sp
   auto bullet_traj = tools::Trajectory(bullet_speed, min_dist, xyz.z());
   if (bullet_traj.unsolvable) throw std::runtime_error("Unsolvable bullet trajectory!");
 
-  return {tools::limit_rad(azim + yaw_offset), -bullet_traj.pitch - pitch_offset};
+  return {tools::limit_rad(azim + yaw_offset), -bullet_traj.pitch - pitch_offset, min_dist};
 }
 
-Trajectory Planner::get_trajectory(Target & target, double yaw0, double bullet_speed)
+Trajectory Planner::get_trajectory(
+  Target & target, double yaw0, double bullet_speed, double & center_distance)
 {
   Trajectory traj;
 
   target.advance_preview_state(-DT * (HALF_HORIZON + 1));
-  auto yaw_pitch_last = aim(target, bullet_speed);
+  auto last = aim(target, bullet_speed);
 
   target.advance_preview_state(DT);  // [0] = -HALF_HORIZON * DT -> [HHALF_HORIZON] = 0
-  auto yaw_pitch = aim(target, bullet_speed);
+  auto current = aim(target, bullet_speed);
 
   for (int i = 0; i < HORIZON; i++) {
     target.advance_preview_state(DT);
-    auto yaw_pitch_next = aim(target, bullet_speed);
+    const auto next = aim(target, bullet_speed);
 
-    auto yaw_vel = tools::limit_rad(yaw_pitch_next(0) - yaw_pitch_last(0)) / (2 * DT);
-    auto pitch_vel = (yaw_pitch_next(1) - yaw_pitch_last(1)) / (2 * DT);
+    auto yaw_vel = tools::limit_rad(next.yaw - last.yaw) / (2 * DT);
+    auto pitch_vel = (next.pitch - last.pitch) / (2 * DT);
 
-    traj.col(i) << tools::limit_rad(yaw_pitch(0) - yaw0), yaw_vel, yaw_pitch(1), pitch_vel;
+    traj.col(i) << tools::limit_rad(current.yaw - yaw0), yaw_vel, current.pitch, pitch_vel;
+    // The reference uses the current sample. The next one only supplies the derivative.
+    if (i == HALF_HORIZON) center_distance = current.armor_distance;
 
-    yaw_pitch_last = yaw_pitch;
-    yaw_pitch = yaw_pitch_next;
+    last = current;
+    current = next;
   }
 
   return traj;
@@ -322,7 +325,7 @@ void Planner::adjust_near_yaw(double deg)
   {
     std::lock_guard<std::mutex> lock(plan_mutex_);
     if (distance_offsets_.empty()) return;
-    std::get<1>(distance_offsets_.front()) += deg / 57.3;  // 表第一行(0.5m) yaw
+    std::get<1>(distance_offsets_.front()) += deg / 57.3;  // 表第一行 yaw
   }
   print_current_offsets();
 }
@@ -332,7 +335,7 @@ void Planner::adjust_near_pitch(double deg)
   {
     std::lock_guard<std::mutex> lock(plan_mutex_);
     if (distance_offsets_.empty()) return;
-    std::get<2>(distance_offsets_.front()) += deg / 57.3;  // 表第一行(0.5m) pitch
+    std::get<2>(distance_offsets_.front()) += deg / 57.3;  // 表第一行 pitch
   }
   print_current_offsets();
 }
@@ -342,7 +345,7 @@ void Planner::adjust_far_yaw(double deg)
   {
     std::lock_guard<std::mutex> lock(plan_mutex_);
     if (distance_offsets_.size() < 2) return;
-    std::get<1>(distance_offsets_.back()) += deg / 57.3;  // 表最后一行(2.5m) yaw
+    std::get<1>(distance_offsets_.back()) += deg / 57.3;  // 表最后一行 yaw
   }
   print_current_offsets();
 }
@@ -352,7 +355,7 @@ void Planner::adjust_far_pitch(double deg)
   {
     std::lock_guard<std::mutex> lock(plan_mutex_);
     if (distance_offsets_.size() < 2) return;
-    std::get<2>(distance_offsets_.back()) += deg / 57.3;  // 表最后一行(2.5m) pitch
+    std::get<2>(distance_offsets_.back()) += deg / 57.3;  // 表最后一行 pitch
   }
   print_current_offsets();
 }

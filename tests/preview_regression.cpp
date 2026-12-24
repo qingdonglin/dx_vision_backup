@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -100,26 +101,46 @@ int main(int argc, char ** argv)
         const auto delayed_plan = planner.plan(delayed, 16.5);
         require(delayed_plan.control && delayed_plan.converged, "Delayed MPC plan failed");
         require(
+          std::abs(delayed_plan.armor_distance - preview.xyza.head<2>().norm()) < 1e-10,
+          "Plot must match the selected plate at the reference sample");
+        require(
           (planner.debug_xyza - preview.xyza).norm() < 1e-10,
           "MPC debug point was overwritten by the end of the horizon");
         ++checked;
       }
     }
+    // The live table is user-calibrated. Check its endpoints independently of the values.
+    const auto offsets =
+      YAML::LoadFile(argv[1])["distance_offsets"].as<std::vector<std::vector<double>>>();
     auto stationary = fixture(0, 0, frame_time, 1.7);
     const auto initial = planner.plan(stationary, 16.5);
     require(initial.control, "Stationary MPC plan failed");
     const tools::Trajectory flight(16.5, 1.5, 0.1);
-    require(std::abs(initial.target_yaw - 0.5 / 57.3) < 1e-6, "Wrong linear yaw interpolation");
+    // Interpolate independently at 1.5 m, including the fraction contributed by the near key.
+    double yaw = 0, pitch = 0, near_weight = 0;
+    for (std::size_t i = 0; i < offsets.size(); ++i) {
+      const auto & row = offsets[i];
+      const double left = i == 0 ? 1 : (1.5 - offsets[i - 1][0]) / (row[0] - offsets[i - 1][0]);
+      const double right = i + 1 == offsets.size() ? 1 :
+        (offsets[i + 1][0] - 1.5) / (offsets[i + 1][0] - row[0]);
+      const double weight = std::max(0.0, std::min(left, right));
+      yaw += weight * row[1];
+      pitch += weight * row[2];
+      if (i == 0) near_weight = weight;
+    }
+    require(std::abs(initial.target_yaw - yaw / 57.3) < 1e-6, "Wrong linear yaw interpolation");
     require(
-      std::abs(initial.target_pitch + flight.pitch + 6.75 / 57.3) < 1e-6,
+      std::abs(initial.target_pitch + flight.pitch + pitch / 57.3) < 1e-6,
       "Wrong linear pitch interpolation");
     sample("offset_initial", initial);
     planner.adjust_near_yaw(0.5);
     planner.adjust_near_pitch(0.5);
     const auto near = planner.plan(stationary, 16.5);
-    require(std::abs(near.target_yaw - 0.75 / 57.3) < 1e-6, "Near yaw key changed interpolation");
+    yaw += 0.5 * near_weight;
+    pitch += 0.5 * near_weight;
+    require(std::abs(near.target_yaw - yaw / 57.3) < 1e-6, "Near yaw key changed interpolation");
     require(
-      std::abs(near.target_pitch + flight.pitch + 7.0 / 57.3) < 1e-6,
+      std::abs(near.target_pitch + flight.pitch + pitch / 57.3) < 1e-6,
       "Near pitch key changed interpolation");
     sample("offset_near", near);
     planner.adjust_far_yaw(-0.5);
@@ -127,6 +148,15 @@ int main(int argc, char ** argv)
     sample("offset_far", planner.plan(stationary, 16.5));
     planner.reset_offsets();
     sample("offset_reset", planner.plan(stationary, 16.5));
+    for (const auto & row : offsets) {
+      const auto plan = planner.plan(fixture(0, 0, frame_time, row[0] + 0.2), 16.5);
+      const tools::Trajectory flight(16.5, row[0], 0.1);
+      require(std::abs(plan.armor_distance - row[0]) < 1e-9, "Wrong plate lookup distance");
+      require(std::abs(plan.target_yaw - row[1] / 57.3) < 1e-6, "Wrong table yaw");
+      require(
+        std::abs(plan.target_pitch + flight.pitch + row[2] / 57.3) < 1e-6, "Wrong table pitch");
+    }
+    require(planner.plan(std::nullopt, 16.5).armor_distance == 0, "Invalid plan kept a distance");
     std::cout << "PREVIEW_CASES " << checked << '\n';
   } catch (const std::exception & e) {
     std::cerr << "FAIL: " << e.what() << '\n';

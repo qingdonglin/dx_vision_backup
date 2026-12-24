@@ -19,8 +19,8 @@ namespace auto_aim
 
 struct AimPoint
 {
-  bool valid;
-  Eigen::Vector4d xyza;
+  bool valid = false;
+  Eigen::Vector4d xyza = Eigen::Vector4d::Zero();
 };
 
 class Aimer
@@ -28,6 +28,8 @@ class Aimer
 public:
   AimPoint debug_aim_point;
   explicit Aimer(const std::string & config_path);
+  // Read on the calling thread immediately after aim(). Zero indicates no lookup.
+  double armor_distance() const { return armor_distance_; }
   io::Command aim(
     std::list<Target> targets, std::chrono::steady_clock::time_point timestamp, double bullet_speed,
     bool to_now = true);
@@ -37,6 +39,7 @@ public:
     io::ShootMode shoot_mode, bool to_now = true);
 
 private:
+  double armor_distance_ = 0.0;
   double yaw_offset_;
   std::optional<double> left_yaw_offset_, right_yaw_offset_;
   double pitch_offset_;

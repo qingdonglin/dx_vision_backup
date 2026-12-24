@@ -1,5 +1,6 @@
 #include "commandgener.hpp"
 
+#include "tasks/auto_aim/armor_distance_plot.hpp"
 #include "tools/math_tools.hpp"
 
 namespace auto_aim
@@ -38,6 +39,10 @@ void CommandGener::push(
 void CommandGener::generate_command()
 {
   auto t0 = std::chrono::steady_clock::now();
+  // Idle diagnostics must never change the active Aimer's plate selection.
+  std::optional<Aimer> preview;
+  if (debug_) preview.emplace(aimer_);
+  auto next_preview = t0;
   bool was_active = false;
   while (!stop_) {
     std::optional<Input> input;
@@ -97,12 +102,27 @@ void CommandGener::generate_command()
         data["cmd_pitch"] = pitch * 57.3;
         data["shoot"] = shoot;
         data["is_empty"] = VisionToGimbal.is_empty;
+        add_armor_distance(data, aimer_.armor_distance());
         plotter_.plot(data);
       }
     }
     if ((!input || gimbal_.mode() != io::GimbalMode::AUTO_AIM) && was_active) {
       gimbal_.send(false, false, 0, 0, 0, 0, 0, 0);
       was_active = false;
+      next_preview = t0;
+    }
+    if (preview && !was_active && std::chrono::steady_clock::now() >= next_preview) {
+      // Keep Plot visible in idle mode at 20 Hz. No command is sent from this path.
+      const auto now = std::chrono::steady_clock::now();
+      next_preview = now + std::chrono::milliseconds(50);
+      double distance = 0.0;
+      if (input && !input->targets_.empty()) {
+        preview->aim(input->targets_, input->t, input->bullet_speed);
+        distance = preview->armor_distance();
+      }
+      nlohmann::json data{{"t", tools::delta_time(now, t0)}};
+      add_armor_distance(data, distance);
+      plotter_.plot(data);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));  //approximately 200Hz
   }

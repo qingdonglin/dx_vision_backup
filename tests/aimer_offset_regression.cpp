@@ -84,6 +84,7 @@ try {
     const auto expected = run(baseline, target);
     const auto actual = run(table, target);
     require(expected.control && actual.control, "stationary fixture must be valid");
+    near(table.armor_distance(), row[0], "Plot distance must not clamp to a table endpoint");
     near(actual.yaw - expected.yaw, row[1] / 57.3, "yaw interpolation or degree conversion");
     near(actual.pitch - expected.pitch, -row[2] / 57.3, "pitch interpolation or sign");
   }
@@ -93,6 +94,7 @@ try {
     const auto actual = run(table, target);
     require(expected.control && actual.control, "moving/radial fixture must be valid");
     const double distance = table.debug_aim_point.xyza.head<2>().norm();
+    near(table.armor_distance(), distance, "Plot must use the final predicted plate in XY");
     require(
       distance > 0.5 && distance < 1.5, "fixture must remain in first interpolation interval");
     const double ratio = distance - 0.5;
@@ -135,6 +137,7 @@ try {
   near(no_override.yaw, normal.yaw, "unset left override retains distance yaw");
   const auto empty = table.aim({}, target.timestamp(), 16.5, false);
   require(!empty.control && !empty.shoot, "no-target behavior");
+  near(table.armor_distance(), 0, "no stale distance after loss");
   near(empty.yaw, 0, "empty yaw");
   near(empty.pitch, 0, "empty pitch");
   for (const char * invalid :

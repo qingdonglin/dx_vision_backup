@@ -51,6 +51,7 @@ struct Plan
   float pitch{};
   float pitch_vel{};
   float pitch_acc{};
+  double armor_distance{};  // Horizontal lookup distance (m) at the reference sample, for Plot.
 };
 
 class Planner
@@ -68,10 +69,10 @@ public:
     Target target, double bullet_speed, std::chrono::steady_clock::time_point frame_time,
     std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
   // ===== 按键动态调参（distance_offsets 表）=====
-  void adjust_near_yaw(double deg);    // 改表第一行(0.5m)的 yaw
-  void adjust_near_pitch(double deg);  // 改表第一行(0.5m)的 pitch
-  void adjust_far_yaw(double deg);     // 改表最后一行(2.5m)的 yaw
-  void adjust_far_pitch(double deg);   // 改表最后一行(2.5m)的 pitch
+  void adjust_near_yaw(double deg);    // 改表第一行的 yaw
+  void adjust_near_pitch(double deg);  // 改表第一行的 pitch
+  void adjust_far_yaw(double deg);     // 改表最后一行的 yaw
+  void adjust_far_pitch(double deg);   // 改表最后一行的 pitch
   void reset_offsets();                // 恢复 yaml 原始表值
   void print_current_offsets();        // 打印整张表（度）
 private:
@@ -96,8 +97,13 @@ private:
   // 根据距离计算插值后的偏移量
   std::pair<double, double> get_offset_by_distance(double distance);
 
-  Eigen::Matrix<double, 2, 1> aim(const Target & target, double bullet_speed);
-  Trajectory get_trajectory(Target & target, double yaw0, double bullet_speed);
+  struct AimSample
+  {
+    double yaw, pitch, armor_distance;
+  };
+  AimSample aim(const Target & target, double bullet_speed);
+  Trajectory get_trajectory(
+    Target & target, double yaw0, double bullet_speed, double & center_distance);
 };
 
 }  // namespace auto_aim

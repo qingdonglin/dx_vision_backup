@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "src/mpc_session.hpp"
+#include "tasks/auto_aim/multithread/commandgener.hpp"
 #include "tools/crc.hpp"
 
 using namespace std::chrono_literals;
@@ -26,6 +27,35 @@ namespace
 void check(bool ok, const char * message)
 {
   if (!ok) throw std::runtime_error(message);
+}
+
+nlohmann::json read_plot(int udp)
+{
+  pollfd pfd{udp, POLLIN, 0};
+  check(poll(&pfd, 1, 300) > 0, "missing plot data");
+  char buffer[8192];
+  const auto count = recv(udp, buffer, sizeof(buffer), 0);
+  check(count > 0, "empty plot packet");
+  return nlohmann::json::parse(buffer, buffer + count);
+}
+
+void expect_distance(int udp, double expected, bool mpc)
+{
+  const auto deadline = Clock::now() + 500ms;
+  do {
+    const auto data = read_plot(udp);
+    if (data.contains("plan_yaw") != mpc) continue;
+    const double distance = data.at("armor_distance");
+    check(data.at("armor_distance_valid") == int(distance > 0), "wrong distance flag");
+    if (std::abs(distance - expected) > 1e-8) continue;
+    if (expected > 0 && mpc)
+      check(std::abs(data.at("distance").get<double>() - expected - 0.2) < 1e-8,
+            "target center and plate mixed up");
+    std::cout << (mpc ? "MPC" : "MT") << " armor_distance=" << distance
+              << " valid=" << data.at("armor_distance_valid") << '\n';
+    return;
+  } while (Clock::now() < deadline);
+  throw std::runtime_error("unexpected plate distance or stale Plot sample");
 }
 
 struct Fixture
@@ -184,12 +214,9 @@ try {
     session.publish({auto_aim::Target(3, 0, 0.2, 0.1)}, false, gimbal.state().generation);
     bool visible = false;
     for (int i = 0; i < 6 && !visible; ++i) {
-      pollfd pfd{udp, POLLIN, 0};
-      check(poll(&pfd, 1, 200) > 0, "missing plot data");
-      char buffer[8192];
-      const auto count = recv(udp, buffer, sizeof(buffer), 0);
-      check(count > 0, "empty plot packet");
-      const auto data = nlohmann::json::parse(buffer, buffer + count);
+      const auto data = read_plot(udp);
+      check(data.at("armor_distance_valid") == 0 && data.at("armor_distance") == 0,
+            "unconfirmed target reported as valid");
       visible = std::abs(data.at("plan_pitch").get<double>()) > 1e-3;
       check(data.at("output_control") == 0 && data.at("fire") == 0, "debug sent control");
       check(test.read_packet().mode == 0, "debug serial output");
@@ -199,6 +226,34 @@ try {
           "missing speed assumption");
     }
     check(visible && !session.failed(), "diagnostic plan suppressed");
+    for (double d : {0.5, 2.8, 3.0, 3.25}) {
+      session.publish({auto_aim::Target(d + 0.2, 0, 0.2, 0.1)}, true, gimbal.state().generation);
+      expect_distance(udp, d, true);
+    }
+    session.clear();
+    expect_distance(udp, 0, true);
+  }
+  {
+    tools::Plotter plotter("127.0.0.1", ntohs(endpoint.sin_port));
+    auto_aim::Shooter shooter(test.config.string());
+    auto_aim::Aimer aimer(test.config.string());
+    auto_aim::multithread::CommandGener worker(shooter, aimer, gimbal, plotter, true);
+    const auto push = [&](double d) {
+      auto_aim::Target target(d + 0.2, 0, 0.2, 0.1);
+      worker.push({target}, target.timestamp(), 16.5, Eigen::Vector3d::Zero());
+      expect_distance(udp, d, false);
+    };
+    push(0.5);
+    push(2.8);
+    check(aimer.armor_distance() == 0, "idle preview changed active selection");
+    test.mode = 1;
+    std::this_thread::sleep_for(30ms);
+    push(3.0);
+    push(3.25);
+    worker.push({}, Clock::now(), 16.5, Eigen::Vector3d::Zero());
+    expect_distance(udp, 0, false);
+    push(0.5);
+    expect_distance(udp, 0, false);  // Expiry without another push.
   }
   close(udp);
   std::cout << "pseudo-terminal guards passed\n";

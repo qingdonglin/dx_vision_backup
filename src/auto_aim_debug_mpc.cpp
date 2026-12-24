@@ -152,12 +152,12 @@ try {
     auto key = cv::waitKey(1);
     if (key == 'q') break;
     // ===== 按键动态调 distance_offsets 表 =====
-    // 近点(表第一行, 0.5m): w/s 调 pitch, a/d 调 yaw
+    // 近点(表第一行): w/s 调 pitch, a/d 调 yaw
     if (key == 'w') planner.adjust_near_pitch(0.5);
     if (key == 's') planner.adjust_near_pitch(-0.5);
     if (key == 'a') planner.adjust_near_yaw(0.5);
     if (key == 'd') planner.adjust_near_yaw(-0.5);
-    // 远点(表最后一行, 2.5m): i/k 调 pitch, j/l 调 yaw
+    // 远点(表最后一行): i/k 调 pitch, j/l 调 yaw
     if (key == 'i') planner.adjust_far_pitch(0.5);
     if (key == 'k') planner.adjust_far_pitch(-0.5);
     if (key == 'j') planner.adjust_far_yaw(0.5);

@@ -54,6 +54,7 @@ io::Command Aimer::aim(
   std::list<Target> targets, std::chrono::steady_clock::time_point timestamp, double bullet_speed,
   bool to_now)
 {
+  armor_distance_ = 0.0;
   if (targets.empty()) return {false, false, 0, 0};
   auto target = targets.front();
 
@@ -138,7 +139,8 @@ io::Command Aimer::aim(
 
   // 计算最终角度
   Eigen::Vector3d final_xyz = debug_aim_point.xyza.head(3);
-  const auto [yaw_offset, pitch_offset] = get_offset_by_distance(final_xyz.head<2>().norm());
+  armor_distance_ = final_xyz.head<2>().norm();
+  const auto [yaw_offset, pitch_offset] = get_offset_by_distance(armor_distance_);
   double yaw = std::atan2(final_xyz.y(), final_xyz.x()) + yaw_offset;
   double pitch = -(current_traj.pitch + pitch_offset);  //世界坐标系下pitch向上为负
   return {true, false, yaw, pitch};

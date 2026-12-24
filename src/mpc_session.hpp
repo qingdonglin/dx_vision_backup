@@ -7,6 +7,7 @@
 #include <thread>
 
 #include "io/gimbal/gimbal.hpp"
+#include "tasks/auto_aim/armor_distance_plot.hpp"
 #include "tasks/auto_aim/planner/planner.hpp"
 #include "tools/logger.hpp"
 #include "tools/math_tools.hpp"
@@ -148,6 +149,11 @@ private:
       {"diff_yaw", tools::limit_rad(plan.yaw - gs.yaw) * deg},
       {"diff_pitch", (plan.pitch - gs.pitch) * deg},
       {"distance", x ? std::hypot((*x)[0], (*x)[2]) : 0.0}};
+    // Permit a fresh diagnostic measurement even when the gimbal is idle.
+    const bool tracked = frame.confirmed && frame.target && frame.generation == gs.generation &&
+                         now >= frame.target->timestamp() &&
+                         now - frame.target->timestamp() < std::chrono::milliseconds(100);
+    add_armor_distance(data, tracked ? plan.armor_distance : 0.0);
     plotter_->plot(data);
   }
 };
